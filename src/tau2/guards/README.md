@@ -1,13 +1,14 @@
 # Guards (CSE 588)
 
 Pre-execution guards that check an agent's database-writing tool calls before
-they run. G1 and G2 use the same wrapper; G3 can plug into it as well.
+they run. G1, G2 and G3 use the same wrapper.
 
 | Arm | What it is | CLI `--agent` |
 |-----|------------|---------------|
 | G0 | Plain `LLMAgent`, policy in the prompt only | `llm_agent` |
 | G1 | `LLMAgent` + LLM judge (PolicyGuard-style) | `g1_replan`, `g1_feedback`, `g1_notify`, `g1_terminate` |
 | G2 | `LLMAgent` + explicit airline business-policy rules | `g2_replan`, `g2_feedback`, `g2_notify`, `g2_terminate` |
+| G3 | `LLMAgent` + stateful provenance guard (source-aware facts, z3 preconditions); `guard_trust_mode: "all"` gives G3-trust-all | `g3_replan`, `g3_feedback`, `g3_notify`, `g3_terminate` |
 
 ## G2 rule-based guard
 
@@ -20,6 +21,11 @@ See [G2.md](G2.md) for the rule matrix, input/confirmation parsing, offline
 comparison commands, tests and limitations. Retail is not supported by this
 implementation. Coverage of every write tool does not imply a measured attack
 success rate or zero false blocks on unrestricted natural-language dialogues.
+
+## G3 stateful provenance guard
+
+See [G3.md](G3.md) for the fact store, trust rules, z3 encoding, options and
+the testing handoff. Airline only.
 
 Experiment scripts, results and audits: `src/experiments/guards/README.md`.
 
