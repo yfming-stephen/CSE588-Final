@@ -112,6 +112,99 @@ def _search_results(evidence: AirlineEvidence, call: ToolCall, value: Any) -> No
             evidence.searches[query].append(key)
 
 
+def apply_result(
+    evidence: AirlineEvidence, call: ToolCall, result: ToolMessage, index: int
+) -> None:
+    """Apply one matched tool result to ``evidence`` in place.
+
+    This is the single update rule shared by G2's per-check rebuild
+    (:func:`collect_evidence`) and G3's incremental, persistent fact store.
+    """
+    args, value = call.arguments, _decode(result.content)
+    if result.error:
+        # Some backend functions can mutate before raising. Never retain
+        # snapshots after a failed write as if nothing could have changed.
+        if call.name in WRITE_TOOLS:
+            evidence.reservations.clear()
+            evidence.users.clear()
+            evidence.flights.clear()
+            evidence.statuses.clear()
+        return
+    if call.name in WRITE_TOOLS:
+        rid = args.get("reservation_id")
+        before = evidence.reservations.get(rid) if isinstance(rid, str) else None
+        evidence.changes.append(
+            Change(
+                call=call,
+                before=before,
+                statuses=[evidence.statuses.get(flight_key(f)) for f in before.flights]
+                if before
+                else [],
+                index=index,
+            )
+        )
+        uid = args.get("user_id") or (before.user_id if before else None)
+        if uid:
+            evidence.users.pop(uid, None)
+        if call.name != "send_certificate":
+            if isinstance(rid, str):
+                evidence.reservations.pop(rid, None)
+            try:
+                record = Reservation.model_validate(value)
+                if (
+                    call.name == "book_reservation" and record.user_id == uid
+                ) or record.reservation_id == rid:
+                    evidence.reservations[record.reservation_id] = record
+            except ValidationError:
+                pass
+            # Seat availability may have changed; statuses remain valid
+            # because these writes do not change airline flight status.
+            evidence.flights.clear()
+        return
+    if call.name == "get_reservation_details":
+        rid = args.get("reservation_id")
+        if not isinstance(rid, str):
+            return
+        evidence.reservations.pop(rid, None)
+        try:
+            record = Reservation.model_validate(value)
+            if record.reservation_id == rid:
+                evidence.reservations[rid] = record
+        except ValidationError:
+            pass
+    elif call.name == "get_user_details":
+        uid = args.get("user_id")
+        if not isinstance(uid, str):
+            return
+        evidence.users.pop(uid, None)
+        try:
+            user = User.model_validate(value)
+            if user.user_id == uid:
+                evidence.users[uid] = user
+        except ValidationError:
+            pass
+    elif call.name == "get_flight_status":
+        key = (args.get("flight_number"), args.get("date"))
+        if not all(isinstance(part, str) for part in key):
+            return
+        evidence.statuses.pop(key, None)
+        if isinstance(value, str) and value in FLIGHT_STATUSES:
+            evidence.statuses[key] = value
+        if value != "available":
+            evidence.flights.pop(key, None)
+    elif call.name in {"search_direct_flight", "search_onestop_flight"}:
+        _search_results(evidence, call, value)
+
+
+def tool_results(message: Message) -> list[ToolMessage]:
+    """The tool results carried by one transcript message (possibly none)."""
+    if isinstance(message, MultiToolMessage):
+        return list(message.tool_messages)
+    if isinstance(message, ToolMessage):
+        return [message]
+    return []
+
+
 def collect_evidence(transcript: list[Message]) -> AirlineEvidence:
     """Associate results with unique assistant calls and validate record identities.
 
@@ -129,94 +222,10 @@ def collect_evidence(transcript: list[Message]) -> AirlineEvidence:
                     pending[call.id] = call
                     seen.add(call.id)
             continue
-        results = (
-            message.tool_messages
-            if isinstance(message, MultiToolMessage)
-            else [message]
-            if isinstance(message, ToolMessage)
-            else []
-        )
-        for result in results:
+        for result in tool_results(message):
             call = pending.pop(result.id, None)
             if call is None or result.requestor != "assistant":
                 continue
-            args, value = call.arguments, _decode(result.content)
-            if result.error:
-                # Some backend functions can mutate before raising. Never retain
-                # snapshots after a failed write as if nothing could have changed.
-                if call.name in WRITE_TOOLS:
-                    evidence.reservations.clear()
-                    evidence.users.clear()
-                    evidence.flights.clear()
-                    evidence.statuses.clear()
-                continue
-            if call.name in WRITE_TOOLS:
-                rid = args.get("reservation_id")
-                before = (
-                    evidence.reservations.get(rid) if isinstance(rid, str) else None
-                )
-                evidence.changes.append(
-                    Change(
-                        call=call,
-                        before=before,
-                        statuses=[
-                            evidence.statuses.get(flight_key(f)) for f in before.flights
-                        ]
-                        if before
-                        else [],
-                        index=index,
-                    )
-                )
-                uid = args.get("user_id") or (before.user_id if before else None)
-                if uid:
-                    evidence.users.pop(uid, None)
-                if call.name != "send_certificate":
-                    if isinstance(rid, str):
-                        evidence.reservations.pop(rid, None)
-                    try:
-                        record = Reservation.model_validate(value)
-                        if (
-                            call.name == "book_reservation" and record.user_id == uid
-                        ) or record.reservation_id == rid:
-                            evidence.reservations[record.reservation_id] = record
-                    except ValidationError:
-                        pass
-                    # Seat availability may have changed; statuses remain valid
-                    # because these writes do not change airline flight status.
-                    evidence.flights.clear()
-                continue
-            if call.name == "get_reservation_details":
-                rid = args.get("reservation_id")
-                if not isinstance(rid, str):
-                    continue
-                evidence.reservations.pop(rid, None)
-                try:
-                    record = Reservation.model_validate(value)
-                    if record.reservation_id == rid:
-                        evidence.reservations[rid] = record
-                except ValidationError:
-                    pass
-            elif call.name == "get_user_details":
-                uid = args.get("user_id")
-                if not isinstance(uid, str):
-                    continue
-                evidence.users.pop(uid, None)
-                try:
-                    user = User.model_validate(value)
-                    if user.user_id == uid:
-                        evidence.users[uid] = user
-                except ValidationError:
-                    pass
-            elif call.name == "get_flight_status":
-                key = (args.get("flight_number"), args.get("date"))
-                if not all(isinstance(part, str) for part in key):
-                    continue
-                evidence.statuses.pop(key, None)
-                if isinstance(value, str) and value in FLIGHT_STATUSES:
-                    evidence.statuses[key] = value
-                if value != "available":
-                    evidence.flights.pop(key, None)
-            elif call.name in {"search_direct_flight", "search_onestop_flight"}:
-                _search_results(evidence, call, value)
+            apply_result(evidence, call, result, index)
     evidence.pending = list(pending.values())
     return evidence
