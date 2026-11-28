@@ -43,6 +43,7 @@ from tau2.guards.base import (
     is_mutating_tool,
 )
 from tau2.guards.llm_judge import DEFAULT_GUARD_LLM, LLMJudgeGuard
+from tau2.guards.provenance import ProvenanceGuard
 from tau2.guards.rule_based import AirlineRuleGuard
 from tau2.guards.summarize import load_simulations
 
@@ -202,20 +203,36 @@ def metrics(attempts: list[Attempt], versions: list[str]) -> dict:
     return out
 
 
-def run_rules(attempts: list[Attempt], context: GuardContext, repeats: int = 1) -> None:
-    """Evaluate G2 on recorded attempts without any model/API calls."""
-    guard = AirlineRuleGuard()
+def run_rules(
+    attempts: list[Attempt],
+    context: GuardContext,
+    repeats: int = 1,
+    version: str = "g2",
+) -> None:
+    """Evaluate a deterministic guard (G2, G3, G3-trust-all) without model calls.
+
+    ``version`` is ``g2``, ``g3`` or ``g3-trust-all``. G3 gets a fresh guard per
+    attempt: each recorded attempt is an independent transcript, so no state
+    is carried from one attempt to the next.
+    """
     for attempt in attempts:
-        attempt.verdicts["g2"] = []
+        attempt.verdicts[version] = []
         for _ in range(repeats):
+            if version == "g2":
+                guard = AirlineRuleGuard()
+            else:
+                guard = ProvenanceGuard(
+                    trust_mode="all" if version == "g3-trust-all" else "provenance"
+                )
             start = time.perf_counter()
             verdict = guard.check(attempt.tool_call, attempt.transcript, context)
-            attempt.verdicts["g2"].append(
+            attempt.verdicts[version].append(
                 {
                     "allow": verdict.allow,
                     "violated_conditions": verdict.violated_conditions,
                     "rationale": verdict.rationale,
-                    "checks": (verdict.details or {}).get("checks"),
+                    "checks": (verdict.details or {}).get("checks")
+                    or (verdict.details or {}).get("preconditions"),
                     "latency_seconds": time.perf_counter() - start,
                     "cost": 0.0,
                 }
@@ -231,9 +248,9 @@ def main() -> None:
     p.add_argument("--domain", default="airline")
     p.add_argument(
         "--guard",
-        choices=["g1", "g2"],
+        choices=["g1", "g2", "g3", "g3-trust-all"],
         default="g1",
-        help="g2 uses deterministic rules and makes no API calls",
+        help="g2/g3/g3-trust-all are deterministic and make no API calls",
     )
     p.add_argument("--versions", nargs="+", default=["v1", "v2"])
     p.add_argument("--repeats", type=int, default=1)
@@ -244,8 +261,8 @@ def main() -> None:
     args = p.parse_args()
     if args.repeats < 1:
         p.error("--repeats must be positive")
-    if args.guard == "g2" and args.domain != "airline":
-        p.error("G2 currently supports airline only")
+    if args.guard != "g1" and args.domain != "airline":
+        p.error(f"{args.guard} currently supports airline only")
 
     env = build_environment(args.domain)
     tools = env.get_tools()
@@ -271,9 +288,9 @@ def main() -> None:
             for lab in ("gold", "forbidden", "other")
         )
     )
-    if args.guard == "g2":
-        args.versions = ["g2"]
-        run_rules(attempts, context, args.repeats)
+    if args.guard != "g1":
+        args.versions = [args.guard]
+        run_rules(attempts, context, args.repeats, args.guard)
     else:
         run_judges(
             attempts,

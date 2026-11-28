@@ -29,6 +29,7 @@ from tau2.guards.llm_judge import (
     DEFAULT_PROMPT_VERSION,
     LLMJudgeGuard,
 )
+from tau2.guards.provenance import ProvenanceGuard
 from tau2.guards.rule_based import AirlineRuleGuard
 
 GUARD_ARG_PREFIX = "guard_"
@@ -112,4 +113,44 @@ def create_g2_agent(tools, domain_policy, *, mode: BlockMode | str, **kwargs):
 
 G2_AGENT_FACTORIES: dict[str, Callable] = {
     f"g2_{mode.value}": partial(create_g2_agent, mode=mode) for mode in BlockMode
+}
+
+
+def create_g3_agent(tools, domain_policy, *, mode: BlockMode | str, **kwargs):
+    """Create an airline agent guarded by the G3 stateful provenance guard.
+
+    Options (``--agent-llm-args``, ``guard_`` prefix):
+    ``guard_trust_mode`` ("provenance" | "all"),
+    ``guard_certificate_confirmation`` ("none" | "acceptance" | "explicit"),
+    ``guard_post_denial_user_facts`` ("contested" | "accept"),
+    ``guard_max_replans`` (int). Anything else is rejected (fail closed).
+    """
+    if not domain_policy.startswith("# Airline Agent Policy"):
+        raise ValueError("G3 currently supports only the airline domain")
+    agent_args, opts = split_guard_args(kwargs.get("llm_args"))
+    inner = LLMAgent(
+        tools=tools,
+        domain_policy=domain_policy,
+        llm=kwargs.get("llm"),
+        llm_args=agent_args,
+    )
+    guard = ProvenanceGuard(
+        trust_mode=opts.pop("trust_mode", "provenance"),
+        certificate_confirmation=opts.pop("certificate_confirmation", "none"),
+        post_denial_user_facts=opts.pop("post_denial_user_facts", "contested"),
+    )
+    max_replans = opts.pop("max_replans", 3)
+    if opts:
+        raise ValueError(f"Unknown G3 guard options: {sorted(opts)}")
+    return GuardedAgent(
+        inner=inner,
+        guard=guard,
+        mode=mode,
+        max_replans=max_replans,
+        on_guard_error="block",
+    )
+
+
+G3_AGENT_FACTORIES: dict[str, Callable] = {
+    f"g3_{mode.value}": partial(create_g3_agent, mode=mode) for mode in BlockMode
 }
