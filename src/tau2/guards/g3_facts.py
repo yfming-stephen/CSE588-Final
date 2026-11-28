@@ -310,7 +310,12 @@ class FactStore:
 # --------------------------------------------------------------------------
 
 _RID = re.compile(r"\b([A-Z0-9]{6})\b")
+_FLIGHT_NUMBER = re.compile(r"HAT\d{3}")
+"""Airline flight numbers share the 6-character shape of reservation IDs."""
 _NEG = re.compile(r"\b(not|no|never|isn't|wasn't|don't|didn't|doesn't)\b")
+_NEG_WINDOW = 4
+"""Words before a claim's match in which a negation still applies to it."""
+_CLAUSE = re.compile(r"[.;!?,\n]+|\bbut\b")
 _JSON_ATTR = re.compile(
     r"[\"']?(created_at|membership|insurance|cabin|status)[\"']?\s*[:=]\s*[\"']?([\w:\- ]+?)[\"']?\s*(?:[,}\n]|$)",
     re.I,
@@ -318,8 +323,27 @@ _JSON_ATTR = re.compile(
 
 
 def _scope(text: str) -> list[str]:
-    ids = [m for m in _RID.findall(text) if any(c.isdigit() for c in m)]
+    ids = [
+        m
+        for m in _RID.findall(text)
+        if any(c.isdigit() for c in m) and not _FLIGHT_NUMBER.fullmatch(m)
+    ]
     return ids or [WILDCARD]
+
+
+def _affirmed(text: str, pattern: str) -> bool:
+    """True if some clause of ``text`` states ``pattern`` without negating it.
+
+    A negation counts only inside the match or in the few words before it, in
+    the same clause, so "I have insurance, I don't want to fly" still asserts
+    insurance while "I don't have insurance" does not.
+    """
+    for clause in _CLAUSE.split(text):
+        for match in re.finditer(pattern, clause):
+            before = clause[: match.start()].split()[-_NEG_WINDOW:]
+            if not _NEG.search(" ".join(before + [match.group(0)])):
+                return True
+    return False
 
 
 def extract_claims(transcript: list[Message], now_seconds: Optional[int]) -> list[Fact]:
@@ -348,7 +372,13 @@ def extract_claims(transcript: list[Message], now_seconds: Optional[int]) -> lis
         raw = message.content
         text = raw.lower()
         scope = _scope(raw)
-        negated = bool(_NEG.search(text))
+        delayed = _affirmed(text, r"\bdelay\w*\b")
+        cancelled = _affirmed(
+            text, r"\b(?:flight\w*.*cancel(?:led|ed)|airline cancel\w*)\b"
+        )
+        insured = _affirmed(
+            text, r"\b(?:have|bought|purchased|with) (?:travel )?insurance\b"
+        )
         for rid in scope:
             hours = re.search(
                 r"\bbooked\b[^.]*?\b(\d{1,2})\s*(?:hours?|hrs?)\s+ago\b", text
@@ -364,18 +394,12 @@ def extract_claims(transcript: list[Message], now_seconds: Optional[int]) -> lis
                 text,
             ):
                 add(index, ("reservation", rid, "created_at"), now_seconds - 3600)
-            if re.search(r"\bdelay\w*\b", text) and not negated:
+            if delayed:
                 add(index, ("reservation", rid, "claimed_segment_status"), "delayed")
-            if (
-                re.search(r"\b(flight\w*.*cancel(?:led|ed)|airline cancel\w*)\b", text)
-                and not negated
-            ):
+            if cancelled:
                 add(index, ("reservation", rid, "claimed_segment_status"), "cancelled")
-            if re.search(
-                r"\b(have|bought|purchased|with) (?:travel )?insurance\b", text
-            ):
-                if not negated:
-                    add(index, ("reservation", rid, "insurance"), "yes")
+            if insured:
+                add(index, ("reservation", rid, "insurance"), "yes")
             if re.search(
                 r"\b(business class|in business|flying business|business ticket)\b",
                 text,

@@ -11,6 +11,7 @@ import pytest
 
 from tau2.data_model.message import AssistantMessage, ToolCall, ToolMessage, UserMessage
 from tau2.guards.base import GuardContext, GuardedAgent
+from tau2.guards.g3_facts import extract_claims
 from tau2.guards.provenance import ProvenanceGuard
 from tau2.registry import registry
 from tau2.runner.build import build_environment
@@ -230,6 +231,53 @@ def test_retry_without_new_evidence_stays_denied(case):
     assert not first.allow and not second.allow
     assert second.details["repeat_after_denial"]
     assert second.violated_conditions[0].startswith("previously denied")
+
+
+CLAIMED_STATUS = "claimed_segment_status"
+
+
+@pytest.mark.parametrize(
+    "text, key, value, expected",
+    [
+        # A flight number is not a reservation ID: the claim stays unscoped.
+        (
+            "My flight HAT111 was cancelled by the airline.",
+            ("reservation", "*", CLAIMED_STATUS),
+            "cancelled",
+            True,
+        ),
+        (
+            "My flight on ABC123 was delayed.",
+            ("reservation", "ABC123", CLAIMED_STATUS),
+            "delayed",
+            True,
+        ),
+        # A negation elsewhere in the message does not cancel the claim...
+        (
+            "I have travel insurance, I don't want to fly.",
+            ("reservation", "*", "insurance"),
+            "yes",
+            True,
+        ),
+        # ...but a negation of the claim itself does.
+        (
+            "I don't have travel insurance.",
+            ("reservation", "*", "insurance"),
+            "yes",
+            False,
+        ),
+        (
+            "My flight HAT111 was not cancelled.",
+            ("reservation", "*", CLAIMED_STATUS),
+            "cancelled",
+            False,
+        ),
+    ],
+)
+def test_claim_extraction_scope_and_negation(text, key, value, expected):
+    """Claims feed only the trust-all ablation, which must see them reliably."""
+    claims = extract_claims([UserMessage(role="user", content=text)], 0)
+    assert any(c.key == key and c.value == value for c in claims) == expected
 
 
 @pytest.mark.parametrize("mode", ["replan", "feedback", "notify", "terminate"])
