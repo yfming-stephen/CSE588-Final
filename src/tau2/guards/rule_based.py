@@ -1,4 +1,4 @@
-"""G2: deterministic, per-call airline business-policy guard."""
+"""G2: deterministic, per-call business-policy guards."""
 
 from __future__ import annotations
 
@@ -11,6 +11,8 @@ from tau2.data_model.message import Message, ToolCall
 from tau2.guards.airline_evidence import collect_evidence
 from tau2.guards.airline_rules import ARGUMENT_MODELS, AirlineChecks
 from tau2.guards.base import Guard, GuardContext, GuardDecision
+from tau2.guards.retail_rules import POLICY_HEADING as RETAIL_POLICY_HEADING
+from tau2.guards.retail_rules import RetailRuleGuard
 
 
 class AirlineRuleGuard(Guard):
@@ -116,3 +118,12 @@ class AirlineRuleGuard(Guard):
             },
             cost=0.0,
         )
+
+
+def rule_guard_for_policy(domain_policy: str) -> Guard:
+    """Select the rule set for a simulator policy supported by G2."""
+    if domain_policy.startswith("# Airline Agent Policy"):
+        return AirlineRuleGuard()
+    if domain_policy.startswith(RETAIL_POLICY_HEADING):
+        return RetailRuleGuard()
+    raise ValueError("G2 supports the airline and retail domains")

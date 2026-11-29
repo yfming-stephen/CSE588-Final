@@ -7,19 +7,17 @@ they run. G1 and G2 use the same wrapper; G3 can plug into it as well.
 |-----|------------|---------------|
 | G0 | Plain `LLMAgent`, policy in the prompt only | `llm_agent` |
 | G1 | `LLMAgent` + LLM judge (PolicyGuard-style) | `g1_replan`, `g1_feedback`, `g1_notify`, `g1_terminate` |
-| G2 | `LLMAgent` + explicit airline business-policy rules | `g2_replan`, `g2_feedback`, `g2_notify`, `g2_terminate` |
+| G2 | `LLMAgent` + explicit airline or retail business-policy rules | `g2_replan`, `g2_feedback`, `g2_notify`, `g2_terminate` |
 
 ## G2 rule-based guard
 
 G2 checks explicit business-policy conditions before each sensitive call, without
-using a judge model. All six airline writes are covered: booking, cancellation,
-flight/cabin changes, baggage changes, passenger changes and compensation.
-The agent, block modes, logging and replay-safe execution are shared with G1.
+using a judge model. It covers all six airline and seven retail write tools.
+The agent architecture, block modes, logging and replay-safe execution are
+shared with G1.
 
-See [G2.md](G2.md) for the rule matrix, input/confirmation parsing, offline
-comparison commands, tests and limitations. Retail is not supported by this
-implementation. Coverage of every write tool does not imply a measured attack
-success rate or zero false blocks on unrestricted natural-language dialogues.
+See [G2.md](G2.md) for the rule sets, confirmation formats, offline comparisons
+and validation. Retail uses a structured confirmation prompt in the G2 agent.
 
 Experiment scripts, results and audits: `src/experiments/guards/README.md`.
 

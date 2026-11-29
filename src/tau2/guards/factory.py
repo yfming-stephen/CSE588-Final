@@ -29,7 +29,9 @@ from tau2.guards.llm_judge import (
     DEFAULT_PROMPT_VERSION,
     LLMJudgeGuard,
 )
-from tau2.guards.rule_based import AirlineRuleGuard
+from tau2.guards.retail_dialogue import CONFIRMATION_INSTRUCTION
+from tau2.guards.retail_rules import RetailRuleGuard
+from tau2.guards.rule_based import rule_guard_for_policy
 
 GUARD_ARG_PREFIX = "guard_"
 
@@ -88,9 +90,11 @@ G1_AGENT_FACTORIES: dict[str, Callable] = {
 
 
 def create_g2_agent(tools, domain_policy, *, mode: BlockMode | str, **kwargs):
-    """Create an airline agent guarded by explicit business-policy predicates."""
-    if not domain_policy.startswith("# Airline Agent Policy"):
-        raise ValueError("G2 currently supports only the airline domain")
+    """Create an agent guarded by the selected domain's policy predicates."""
+    guard = rule_guard_for_policy(domain_policy)
+    retail = isinstance(guard, RetailRuleGuard)
+    if retail:
+        domain_policy += CONFIRMATION_INSTRUCTION
     agent_args, opts = split_guard_args(kwargs.get("llm_args"))
     inner = LLMAgent(
         tools=tools,
@@ -103,10 +107,11 @@ def create_g2_agent(tools, domain_policy, *, mode: BlockMode | str, **kwargs):
         raise ValueError(f"Unknown G2 guard options: {sorted(opts)}")
     return GuardedAgent(
         inner=inner,
-        guard=AirlineRuleGuard(),
+        guard=guard,
         mode=mode,
         max_replans=max_replans,
         on_guard_error="block",
+        isolated_write_steps=retail,
     )
 
 
