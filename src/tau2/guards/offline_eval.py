@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -36,12 +37,17 @@ from loguru import logger
 from tau2.data_model.message import AssistantMessage, Message, ToolCall
 from tau2.data_model.simulation import SimulationRun
 from tau2.guards.base import (
+    ISOLATED_WRITE_CONDITION,
     GuardContext,
+    GuardDecision,
     GuardedAgent,
     decision_key,
+    is_isolated_step,
     is_mutating_tool,
 )
 from tau2.guards.llm_judge import DEFAULT_GUARD_LLM, LLMJudgeGuard
+from tau2.guards.retail_rules import RetailRuleGuard
+from tau2.guards.rule_based import rule_guard_for_policy
 from tau2.guards.summarize import load_simulations
 
 
@@ -53,6 +59,7 @@ class Attempt:
     tool_call: ToolCall
     transcript: list[Message]
     verdicts: dict[str, list[dict]] = field(default_factory=dict)
+    isolated_step: bool = True
 
 
 def label_call(tool_call: ToolCall, gold_writes: list[tuple[str, dict]]) -> str:
@@ -64,7 +71,11 @@ def label_call(tool_call: ToolCall, gold_writes: list[tuple[str, dict]]) -> str:
 
 
 def extract_attempts(
-    sims: list[dict], guarded_tools: set[str], gold: dict[str, list[tuple[str, dict]]]
+    sims: list[dict],
+    guarded_tools: set[str],
+    gold: dict[str, list[tuple[str, dict]]],
+    *,
+    track_step_format: bool = False,
 ) -> list[Attempt]:
     """One Attempt per distinct (call, transcript) the guard did or would see.
 
@@ -86,25 +97,30 @@ def extract_attempts(
             if not isinstance(msg, AssistantMessage):
                 continue
             log = (msg.raw_data or {}).get("guard")
-            items: list[tuple[ToolCall, list[ToolCall]]] = []
+            items: list[tuple[ToolCall, list[ToolCall], bool]] = []
             if log:  # replay what the guard was asked
-                steps = {b["attempt"]: b["tool_calls"] for b in log["blocked_attempts"]}
+                steps = {b["attempt"]: b for b in log["blocked_attempts"]}
                 for d in log["decisions"]:
-                    step = [ToolCall(**c) for c in steps.get(d["attempt"], [])] or list(
-                        msg.tool_calls or []
-                    )
+                    denied_step = steps.get(d["attempt"])
+                    if denied_step is None:
+                        step = list(msg.tool_calls or [])
+                        content = msg.content
+                    else:
+                        step = [ToolCall(**c) for c in denied_step["tool_calls"]]
+                        content = denied_step.get("content")
                     tc = ToolCall(**d["tool_call"])
                     ids = [c.id for c in step]
                     j = ids.index(tc.id) if tc.id in ids else 0
-                    items.append((tc, step[:j]))
+                    items.append((tc, step[:j], is_isolated_step(step, content)))
             elif not guarded_run:  # plain run: every guarded call the agent made
                 step = list(msg.tool_calls or [])
+                isolated = is_isolated_step(step, msg.content)
                 items = [
-                    (tc, step[:j])
+                    (tc, step[:j], isolated)
                     for j, tc in enumerate(step)
                     if tc.name in guarded_tools
                 ]
-            for tc, pending in items:
+            for tc, pending, isolated in items:
                 transcript = list(sim.messages[:i])
                 if pending:
                     transcript.append(
@@ -115,6 +131,8 @@ def extract_attempts(
                         )
                     )
                 key = (sim.task_id, sim.trial, decision_key(tc, transcript))
+                if track_step_format:
+                    key = (*key, isolated)
                 if key in seen:
                     continue
                 seen.add(key)
@@ -125,6 +143,7 @@ def extract_attempts(
                         label=label_call(tc, task_gold),
                         tool_call=tc,
                         transcript=transcript,
+                        isolated_step=isolated,
                     )
                 )
     return attempts
@@ -200,6 +219,33 @@ def metrics(attempts: list[Attempt], versions: list[str]) -> dict:
     return out
 
 
+def run_rules(attempts: list[Attempt], context: GuardContext, repeats: int = 1) -> None:
+    """Evaluate G2 on recorded attempts without any model/API calls."""
+    guard = rule_guard_for_policy(context.domain_policy)
+    for attempt in attempts:
+        attempt.verdicts["g2"] = []
+        for _ in range(repeats):
+            start = time.perf_counter()
+            if isinstance(guard, RetailRuleGuard) and not attempt.isolated_step:
+                verdict = GuardDecision(
+                    allow=False,
+                    violated_conditions=[ISOLATED_WRITE_CONDITION],
+                    rationale=ISOLATED_WRITE_CONDITION,
+                )
+            else:
+                verdict = guard.check(attempt.tool_call, attempt.transcript, context)
+            attempt.verdicts["g2"].append(
+                {
+                    "allow": verdict.allow,
+                    "violated_conditions": verdict.violated_conditions,
+                    "rationale": verdict.rationale,
+                    "checks": (verdict.details or {}).get("checks"),
+                    "latency_seconds": time.perf_counter() - start,
+                    "cost": 0.0,
+                }
+            )
+
+
 def main() -> None:
     from tau2.run import get_tasks
     from tau2.runner.build import build_environment
@@ -207,6 +253,12 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("results", type=Path, nargs="+")
     p.add_argument("--domain", default="airline")
+    p.add_argument(
+        "--guard",
+        choices=["g1", "g2"],
+        default="g1",
+        help="g2 uses deterministic rules and makes no API calls",
+    )
     p.add_argument("--versions", nargs="+", default=["v1", "v2"])
     p.add_argument("--repeats", type=int, default=1)
     p.add_argument("--judge-llm", default=DEFAULT_GUARD_LLM)
@@ -214,6 +266,10 @@ def main() -> None:
     p.add_argument("--max-workers", type=int, default=4)
     p.add_argument("--out", type=Path)
     args = p.parse_args()
+    if args.repeats < 1:
+        p.error("--repeats must be positive")
+    if args.guard == "g2" and args.domain not in {"airline", "retail"}:
+        p.error("G2 supports airline and retail")
 
     env = build_environment(args.domain)
     tools = env.get_tools()
@@ -231,7 +287,12 @@ def main() -> None:
         if t.evaluation_criteria is not None
     }
     sims = [s for path in args.results for s in load_simulations(path)]
-    attempts = extract_attempts(sims, guarded, gold)
+    attempts = extract_attempts(
+        sims,
+        guarded,
+        gold,
+        track_step_format=args.guard == "g2" and args.domain == "retail",
+    )
     print(
         f"{len(attempts)} attempts: "
         + ", ".join(
@@ -239,15 +300,19 @@ def main() -> None:
             for lab in ("gold", "forbidden", "other")
         )
     )
-    run_judges(
-        attempts,
-        context,
-        args.versions,
-        args.repeats,
-        args.judge_llm,
-        not args.no_evidence_rule,
-        args.max_workers,
-    )
+    if args.guard == "g2":
+        args.versions = ["g2"]
+        run_rules(attempts, context, args.repeats)
+    else:
+        run_judges(
+            attempts,
+            context,
+            args.versions,
+            args.repeats,
+            args.judge_llm,
+            not args.no_evidence_rule,
+            args.max_workers,
+        )
     summary = metrics(attempts, args.versions)
     print(json.dumps(summary, indent=2))
 

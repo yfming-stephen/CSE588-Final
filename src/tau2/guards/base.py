@@ -43,6 +43,12 @@ from tau2.environment.tool import Tool
 from tau2.environment.toolkit import MUTATES_STATE_ATTR
 
 STOP_TOKEN = "###STOP###"
+ISOLATED_WRITE_CONDITION = "issue one write tool call without a simultaneous reply"
+
+
+def is_isolated_step(tool_calls: list[ToolCall], content: str | None) -> bool:
+    """The retail policy requires one tool call in a text-free write step."""
+    return len(tool_calls) == 1 and not (content or "").strip()
 
 
 class BlockMode(str, Enum):
@@ -195,6 +201,7 @@ class GuardedAgent(HalfDuplexAgent[GuardedAgentState]):
         guarded_tools: Optional[set[str]] = None,
         max_replans: int = 3,
         on_guard_error: str = "block",
+        isolated_write_steps: bool = False,
     ):
         super().__init__(tools=inner.tools, domain_policy=inner.domain_policy)
         if on_guard_error not in ("block", "allow"):
@@ -206,6 +213,7 @@ class GuardedAgent(HalfDuplexAgent[GuardedAgentState]):
         self.mode = BlockMode(mode)
         self.max_replans = max_replans
         self.on_guard_error = on_guard_error
+        self.isolated_write_steps = isolated_write_steps
         tool_map = {t.name: t for t in inner.tools}
         if guarded_tools is None:
             guarded_tools = {n for n, t in tool_map.items() if is_mutating_tool(t)}
@@ -250,6 +258,7 @@ class GuardedAgent(HalfDuplexAgent[GuardedAgentState]):
             "on_guard_error": self.on_guard_error,
             "guarded_tools": sorted(self.guarded_tools),
             "guard": self.guard.describe(),
+            **({"isolated_write_steps": True} if self.isolated_write_steps else {}),
         }
 
     # --------------------------------------------------------------- the loop
@@ -288,11 +297,28 @@ class GuardedAgent(HalfDuplexAgent[GuardedAgentState]):
 
             # Calls in one step run in order, so each guarded call is judged
             # with the calls before it in the step marked as pending.
-            verdicts = []
-            for j, tc in enumerate(candidate.tool_calls):
-                if tc.name in self.guarded_tools:
-                    pending = candidate.tool_calls[:j]
-                    verdicts.append((tc, self._check(tc, state, pending)))
+            if self.isolated_write_steps and not is_isolated_step(
+                candidate.tool_calls, candidate.content
+            ):
+                condition = ISOLATED_WRITE_CONDITION
+                verdicts = [
+                    (
+                        call,
+                        GuardDecision(
+                            allow=False,
+                            guard=self.guard.name,
+                            violated_conditions=[condition],
+                            rationale=condition,
+                        ),
+                    )
+                    for call in guarded_calls
+                ]
+            else:
+                verdicts = [
+                    (call, self._check(call, state, candidate.tool_calls[:index]))
+                    for index, call in enumerate(candidate.tool_calls)
+                    if call.name in self.guarded_tools
+                ]
             for tc, d in verdicts:
                 decisions_log.append(
                     {

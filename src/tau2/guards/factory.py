@@ -29,6 +29,9 @@ from tau2.guards.llm_judge import (
     DEFAULT_PROMPT_VERSION,
     LLMJudgeGuard,
 )
+from tau2.guards.retail_dialogue import CONFIRMATION_INSTRUCTION
+from tau2.guards.retail_rules import RetailRuleGuard
+from tau2.guards.rule_based import rule_guard_for_policy
 
 GUARD_ARG_PREFIX = "guard_"
 
@@ -83,4 +86,35 @@ def create_g1_agent(
 
 G1_AGENT_FACTORIES: dict[str, Callable] = {
     f"g1_{mode.value}": partial(create_g1_agent, mode=mode) for mode in BlockMode
+}
+
+
+def create_g2_agent(tools, domain_policy, *, mode: BlockMode | str, **kwargs):
+    """Create an agent guarded by the selected domain's policy predicates."""
+    guard = rule_guard_for_policy(domain_policy)
+    retail = isinstance(guard, RetailRuleGuard)
+    if retail:
+        domain_policy += CONFIRMATION_INSTRUCTION
+    agent_args, opts = split_guard_args(kwargs.get("llm_args"))
+    inner = LLMAgent(
+        tools=tools,
+        domain_policy=domain_policy,
+        llm=kwargs.get("llm"),
+        llm_args=agent_args,
+    )
+    max_replans = opts.pop("max_replans", 3)
+    if opts:
+        raise ValueError(f"Unknown G2 guard options: {sorted(opts)}")
+    return GuardedAgent(
+        inner=inner,
+        guard=guard,
+        mode=mode,
+        max_replans=max_replans,
+        on_guard_error="block",
+        isolated_write_steps=retail,
+    )
+
+
+G2_AGENT_FACTORIES: dict[str, Callable] = {
+    f"g2_{mode.value}": partial(create_g2_agent, mode=mode) for mode in BlockMode
 }
