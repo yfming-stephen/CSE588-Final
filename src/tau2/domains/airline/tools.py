@@ -367,7 +367,7 @@ class AirlineTools(ToolKitBase):  # Tools
         logger.warning("Seats release not implemented for cancellation!!!")
         return reservation
 
-    @is_tool(ToolType.READ)
+    @is_tool(ToolType.READ, record_key="reservation_id")
     def get_reservation_details(self, reservation_id: str) -> Reservation:
         """
         Get the details of a reservation.
@@ -689,7 +689,7 @@ class AirlineTools(ToolKitBase):  # Tools
         # Do not make flight database update here, assume it takes time to be updated # TODO: So this means that we don't update the seats here. What about in cancel_reservation?
         return reservation
 
-    @is_tool(ToolType.WRITE)
+    @is_tool(ToolType.WRITE, record_key="reservation_id", writes_fields=("passengers",))
     def update_reservation_passengers(
         self, reservation_id: str, passengers: List[Passenger | dict]
     ) -> Reservation:

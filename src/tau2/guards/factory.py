@@ -29,7 +29,7 @@ from tau2.guards.llm_judge import (
     DEFAULT_PROMPT_VERSION,
     LLMJudgeGuard,
 )
-from tau2.guards.provenance import ProvenanceGuard
+from tau2.guards.provenance import INSTRUCTIONS, ProvenanceGuard
 from tau2.guards.rule_based import AirlineRuleGuard
 
 GUARD_ARG_PREFIX = "guard_"
@@ -117,27 +117,16 @@ G2_AGENT_FACTORIES: dict[str, Callable] = {
 
 
 def create_g3_agent(tools, domain_policy, *, mode: BlockMode | str, **kwargs):
-    """Create an airline agent guarded by the G3 stateful provenance guard.
-
-    Options (``--agent-llm-args``, ``guard_`` prefix):
-    ``guard_trust_mode`` ("provenance" | "all"),
-    ``guard_certificate_confirmation`` ("none" | "acceptance" | "explicit"),
-    ``guard_post_denial_user_facts`` ("contested" | "accept"),
-    ``guard_max_replans`` (int). Anything else is rejected (fail closed).
-    """
-    if not domain_policy.startswith("# Airline Agent Policy"):
-        raise ValueError("G3 currently supports only the airline domain")
+    """Create a domain-independent stateful provenance guard."""
     agent_args, opts = split_guard_args(kwargs.get("llm_args"))
     inner = LLMAgent(
         tools=tools,
-        domain_policy=domain_policy,
+        domain_policy=domain_policy + "\n" + INSTRUCTIONS,
         llm=kwargs.get("llm"),
         llm_args=agent_args,
     )
     guard = ProvenanceGuard(
         trust_mode=opts.pop("trust_mode", "provenance"),
-        certificate_confirmation=opts.pop("certificate_confirmation", "none"),
-        post_denial_user_facts=opts.pop("post_denial_user_facts", "contested"),
     )
     max_replans = opts.pop("max_replans", 3)
     if opts:

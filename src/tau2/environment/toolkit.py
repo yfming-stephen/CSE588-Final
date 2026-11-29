@@ -64,10 +64,17 @@ class ToolType(str, Enum):
 def is_tool(
     tool_type: ToolType = ToolType.READ,
     mutates_state: Optional[bool] = None,
+    *,
+    record_key: Optional[str] = None,
+    writes_fields: tuple[str, ...] = (),
 ):
     """Decorator to mark a function as a tool.
 
     Args:
+        record_key: Argument identifying a single record. Use a distinct key per
+            record type. A read so annotated returns only that record.
+        writes_fields: Exhaustive top-level fields this write may affect, even on
+            failure. Omit when the tool may also affect other records.
         tool_type: Conceptual classification (READ, WRITE, THINK, GENERIC).
         mutates_state: Whether this tool mutates environment / DB state.
             When ``None`` (the default) the value is **inferred** from
@@ -83,6 +90,8 @@ def is_tool(
         mutates_state = tool_type == ToolType.WRITE
 
     def decorator(func):
+        func.record_key = record_key
+        func.writes_fields = writes_fields
         setattr(func, TOOL_ATTR, True)
         setattr(func, TOOL_TYPE_ATTR, tool_type)
         setattr(func, MUTATES_STATE_ATTR, mutates_state)

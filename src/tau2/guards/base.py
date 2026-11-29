@@ -362,6 +362,8 @@ class GuardedAgent(HalfDuplexAgent[GuardedAgentState]):
                 )
             )
         key = decision_key(tool_call, transcript)
+        if getattr(self.guard, "remember_denials", False):
+            return self._ask_guard(tool_call, transcript)
         cached = state.decision_cache.get(key)
         if cached is not None:
             return cached.model_copy(

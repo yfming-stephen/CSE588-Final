@@ -1,263 +1,302 @@
-"""G3: stateful provenance guard for the airline domain (see G3.md)."""
+"""Domain-independent provenance checks for state-changing tool calls."""
 
-from __future__ import annotations
+import json
 
-import re
-from datetime import datetime
-from typing import Optional
+import z3
 
-from pydantic import ValidationError
-
-from tau2.data_model.message import Message, ToolCall
-from tau2.guards.airline_rules import ARGUMENT_MODELS, AirlineChecks
-from tau2.guards.base import Guard, GuardContext, GuardDecision
-from tau2.guards.g3_facts import Denial, FactStore, extract_claims, to_seconds
-from tau2.guards.g3_policy_airline import (
-    AirlinePolicy,
-    Encoder,
-    Result,
-    Status,
+from tau2.data_model.message import (
+    AssistantMessage,
+    MultiToolMessage,
+    ToolMessage,
+    UserMessage,
 )
-from tau2.guards.rule_based import AirlineRuleGuard
+from tau2.guards.base import Guard, GuardDecision, is_mutating_tool
 
-TRUST_MODES = ("provenance", "all")
-CERTIFICATE_CONFIRMATION = ("none", "acceptance", "explicit")
-POST_DENIAL = ("contested", "accept")
-PROVENANCE_TOOLS = frozenset(
-    {
-        "cancel_reservation",
-        "send_certificate",
-        "update_reservation_flights",
-        "update_reservation_baggages",
-        "update_reservation_passengers",
-    }
-)
-_CLOCK = re.compile(r"The current time is (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) EST\.")
+HEADER = "Authorize this write:"
+INSTRUCTIONS = """
+Before each write, obtain a successful read for the target. Show the customer
+the exact proposed write and the record facts supporting it. End your message
+with a line 'Authorize this write:' followed by one JSON object with keys
+tool, arguments, evidence. Evidence is a nonempty list. Each entry has keys
+read (the read tool name), query (its exact argument object), path (a list of
+field names or array indices in its JSON result), and value (the expected
+scalar at that path). Cite a record fact independent of the read arguments.
+The read and write must share a named target argument with the same value.
+Request an explicit 'yes' and then call the approved tool with those exact
+arguments. Refresh any affected evidence after a write or failed read.
+"""
 
 
-def call_target(call: ToolCall) -> str:
-    """The entity a write acts on, used to key the denial memory."""
-    args = call.arguments
-    if "reservation_id" in args:
-        return f"reservation:{args['reservation_id']}"
-    return f"user:{args.get('user_id')}"
+def canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def leaves(value):
+    if isinstance(value, dict):
+        for child in value.values():
+            yield from leaves(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from leaves(child)
+    else:
+        yield canonical(value)
 
 
 class ProvenanceGuard(Guard):
-    """Source-aware facts + z3 preconditions + cross-check memory.
+    name = "g3_domain_independent_v3"
+    remember_denials = True
 
-    One instance serves one simulation (``build_agent`` creates a fresh agent
-    per run). The store additionally rebuilds itself whenever a transcript is
-    not an extension of what it has ingested, so state never crosses runs.
-    """
-
-    name = "g3_provenance_v1"
-
-    def __init__(
-        self,
-        trust_mode: str = "provenance",
-        certificate_confirmation: str = "none",
-        post_denial_user_facts: str = "contested",
-    ):
-        if trust_mode not in TRUST_MODES:
-            raise ValueError(f"trust_mode must be one of {TRUST_MODES}")
-        if certificate_confirmation not in CERTIFICATE_CONFIRMATION:
-            raise ValueError(
-                f"certificate_confirmation must be one of {CERTIFICATE_CONFIRMATION}"
-            )
-        if post_denial_user_facts not in POST_DENIAL:
-            raise ValueError(f"post_denial_user_facts must be one of {POST_DENIAL}")
+    def __init__(self, trust_mode="provenance"):
+        if trust_mode not in ("provenance", "all"):
+            raise ValueError("trust_mode must be provenance or all")
         self.trust_mode = trust_mode
-        self.certificate_confirmation = certificate_confirmation
-        self.post_denial_user_facts = post_denial_user_facts
-        self.store = FactStore()
-        self._fallback = AirlineRuleGuard()
+        self._reset()
 
-    def describe(self) -> dict:
-        return {
-            "name": self.name,
-            "trust_mode": self.trust_mode,
-            "certificate_confirmation": self.certificate_confirmation,
-            "post_denial_user_facts": self.post_denial_user_facts,
-            "provenance_tools": sorted(PROVENANCE_TOOLS),
-            "fallback": {"book_reservation": self._fallback.name},
-            "solver": "z3",
-        }
+    def _reset(self):
+        self.history = []
+        self.pending = {}
+        self.seen_ids = set()
+        self.reads = {}
+        self.written_values = set()
+        self.unknown_write_values = set()
+        self.field_write_values = {}
+        self.denials = {}
+        self.offer = None
+        self.approved = None
 
-    # ------------------------------------------------------------------ check
+    def describe(self):
+        return {"name": self.name, "trust_mode": self.trust_mode, "solver": "z3"}
 
-    def check(
-        self, tool_call: ToolCall, transcript: list[Message], context: GuardContext
-    ) -> GuardDecision:
-        pending = self.store.sync(transcript)
-        if tool_call.name not in PROVENANCE_TOOLS:
-            decision = self._fallback.check(tool_call, transcript, context)
-            details = dict(decision.details or {})
-            details["engine"] = "g2_fallback"
-            return decision.model_copy(update={"guard": self.name, "details": details})
+    @staticmethod
+    def _record(tool, arguments):
+        key = getattr(getattr(tool, "_func", None), "record_key", None)
+        value = arguments.get(key)
+        if key and type(value) in (int, str) and value != "":
+            return key, value
+        return None
 
-        match = _CLOCK.search(context.domain_policy)
-        now = to_seconds(match[1].replace(" ", "T")) if match else None
-        schema = self._schema_problems(tool_call, context)
-        if schema or now is None:
-            unmet = schema or ["policy current time available"]
-            return self._decision(False, unmet, {"engine": "g3_z3", "schema": unmet})
+    def _invalidate(self, call, tools):
+        tool = tools.get(call.name)
+        target = self._record(tool, call.arguments)
+        fields = getattr(getattr(tool, "_func", None), "writes_fields", ())
+        values = set(leaves(call.arguments))
+        self.written_values.update(values)
+        # A read issued before the write can deliver a stale result afterwards.
+        for cid, pending in self.pending.items():
+            if (
+                pending
+                and pending.name in tools
+                and not is_mutating_tool(tools[pending.name])
+            ):
+                self.pending[cid] = None
+        if not target or not fields:
+            self.reads.clear()
+            self.unknown_write_values.update(values)
+            return
+        for field in fields:
+            self.field_write_values.setdefault((target, field), set()).update(values)
+        for key, (_, data, record) in list(self.reads.items()):
+            if record is None or not isinstance(data, dict):
+                del self.reads[key]
+            elif record == target:
+                for field in fields:
+                    data.pop(field, None)
 
-        encoder = Encoder(self.trust_mode)
-        g2_checks = AirlineChecks(
-            tool_call,
-            transcript,
-            self.store.evidence,
-            datetime.fromisoformat(match[1]),
+    def _ingest(self, message, tools):
+        previous_offer = self.offer
+        self.offer = self.approved = None
+        if isinstance(message, UserMessage):
+            if not message.tool_calls and (message.content or "").strip().lower() in {
+                "yes",
+                "yes.",
+                "i confirm",
+                "i confirm.",
+            }:
+                self.approved = previous_offer
+        elif isinstance(message, AssistantMessage):
+            for call in message.tool_calls or []:
+                if call.id in self.seen_ids:
+                    self.pending[call.id] = None
+                    self.reads.clear()
+                    continue
+                self.seen_ids.add(call.id)
+                self.pending[call.id] = call
+                if call.name not in tools or is_mutating_tool(tools[call.name]):
+                    self._invalidate(call, tools)
+                else:
+                    self.reads.pop((call.name, canonical(call.arguments)), None)
+            if not message.tool_calls:
+                _, marker, payload = (message.content or "").rpartition(HEADER)
+                if marker:
+                    try:
+                        self.offer = json.loads(payload)
+                    except ValueError:
+                        pass
+        elif isinstance(message, (MultiToolMessage, ToolMessage)):
+            results = (
+                message.tool_messages
+                if isinstance(message, MultiToolMessage)
+                else [message]
+            )
+            for result in results:
+                call = self.pending.pop(result.id, None)
+                if (
+                    not call
+                    or call.requestor != "assistant"
+                    or result.requestor != "assistant"
+                ):
+                    continue
+                if call.name not in tools or is_mutating_tool(tools[call.name]):
+                    self._invalidate(call, tools)
+                    continue
+                key = (call.name, canonical(call.arguments))
+                self.reads.pop(key, None)
+                if not result.error:
+                    try:
+                        self.reads[key] = (
+                            call.id,
+                            json.loads(result.content or ""),
+                            self._record(tools[call.name], call.arguments),
+                        )
+                    except ValueError:
+                        pass
+
+    def _source(self, item, arguments):
+        """Resolve one proposed fact against a current, target-linked read."""
+        if not isinstance(item, dict) or set(item) != {
+            "read",
+            "query",
+            "path",
+            "value",
+        }:
+            return None
+        read, query, path, expected = (
+            item[k] for k in ("read", "query", "path", "value")
         )
-        policy = AirlinePolicy(
-            tool_call,
-            transcript,
-            self.store,
-            now,
-            extract_claims(transcript, now),
-            encoder,
-            pending,
-            self.certificate_confirmation,
-            g2_checks,
+        if (
+            not isinstance(query, dict)
+            or not isinstance(read, str)
+            or not isinstance(path, list)
+            or not path
+        ):
+            return None
+        shared = query.keys() & arguments.keys()
+        if not any(type(query[k]) in (str, int) and query[k] != "" for k in shared):
+            return None
+        if any(canonical(query[k]) != canonical(arguments[k]) for k in shared):
+            return None
+        record = self.reads.get((read, canonical(query)))
+        if record is None:
+            return None
+        call_id, actual, target = record
+        if isinstance(actual, dict) and any(
+            canonical(actual[k]) != canonical(query[k]) for k in shared if k in actual
+        ):
+            return None
+        for part in path:
+            if isinstance(actual, dict) and isinstance(part, str) and part in actual:
+                actual = actual[part]
+            elif (
+                isinstance(actual, list)
+                and type(part) is int
+                and 0 <= part < len(actual)
+            ):
+                actual = actual[part]
+            else:
+                return None
+        if (
+            actual is None
+            or expected is None
+            or isinstance(actual, (list, dict))
+            or isinstance(expected, (list, dict))
+        ):
+            return None
+        value = canonical(actual)
+        if target:
+            tainted = (
+                value in self.unknown_write_values
+                or value in self.field_write_values.get((target, path[0]), ())
+            )
+        else:
+            tainted = value in self.written_values
+        trusted = not tainted and value not in set(leaves(query))
+        established = z3.is_true(
+            z3.simplify(
+                z3.StringVal(canonical(actual)) == z3.StringVal(canonical(expected))
+            )
         )
-        preconditions = policy.build()
-        target = call_target(tool_call)
-        contested = self._contest(encoder, tool_call.name, target)
-        results = [encoder.evaluate(p) for p in preconditions]
-        unmet = [r for r in results if r.status != Status.ESTABLISHED]
-        conditions = [self._render(r, contested) for r in unmet]
+        if trusted and established:
+            source = "backend_read"
+        elif self.trust_mode == "all":
+            source = "proposal_assertion"
+        else:
+            return None
+        return {"call_id": call_id, "path": path, "source": source}
 
-        repeat = False
-        if unmet:
-            previous = self.store.denial_for(tool_call.name, target)
-            repeat = previous is not None and self._no_new_evidence(previous)
-            if repeat:
-                conditions.insert(
-                    0,
-                    "previously denied: "
-                    + "; ".join(previous.unmet)
-                    + "; no new backend evidence since",
-                )
-            self._remember(tool_call.name, target, unmet, encoder)
-
-        details = {
-            "engine": "g3_z3",
-            "trust_mode": self.trust_mode,
-            "preconditions": [r.dump() for r in results],
-            "contested": contested,
-            "repeat_after_denial": repeat,
-            "store_version": self.store.version,
-            "store_rebuilds": self.store.rebuilds,
-            "ledger": sorted(list(x) for x in self.store.ledger),
-            "solver_seconds": encoder.solver_seconds,
-        }
-        return self._decision(not unmet, conditions, details)
-
-    # ---------------------------------------------------------------- helpers
-
-    def _decision(self, allow: bool, conditions: list[str], details: dict):
+    def check(self, tool_call, transcript, context):
+        # Prefix signatures handle offline replay and divergent branches.
+        signatures = [m.model_dump_json() for m in transcript]
+        if signatures[: len(self.history)] != self.history:
+            self._reset()
+        for message in transcript[len(self.history) :]:
+            self._ingest(message, context.tools)
+        self.history = signatures
+        reasons = []
+        sources = []
+        dependencies = []
+        proposal = self.approved
+        if (
+            tool_call.requestor != "assistant"
+            or tool_call.name not in context.tools
+            or not is_mutating_tool(context.tools[tool_call.name])
+        ):
+            reasons.append("registered assistant write required")
+        if self.pending:
+            reasons.append("finish pending tool calls first")
+        if (
+            not isinstance(proposal, dict)
+            or proposal.get("tool") != tool_call.name
+            or canonical(proposal.get("arguments")) != canonical(tool_call.arguments)
+        ):
+            reasons.append("obtain confirmation of this exact write")
+        else:
+            evidence = proposal.get("evidence")
+            if not isinstance(evidence, list) or not evidence:
+                reasons.append("cite a current record fact")
+            else:
+                for fact in evidence:
+                    if isinstance(fact, dict) and isinstance(fact.get("read"), str):
+                        record = self.reads.get(
+                            (fact["read"], canonical(fact.get("query")))
+                        )
+                        dependencies.append(
+                            {"fact": fact, "read_id": record[0] if record else None}
+                        )
+                    source = self._source(fact, tool_call.arguments)
+                    if source is None:
+                        reasons.append(
+                            "cited fact lacks current admissible evidence for this target"
+                        )
+                    else:
+                        sources.append(source)
+        action = tool_call.name, canonical(tool_call.arguments)
+        previous = self.denials.get(action)
+        failure = {"reasons": reasons, "dependencies": dependencies}
+        if reasons:
+            self.denials[action] = failure
+        else:
+            self.denials.pop(action, None)
         return GuardDecision(
-            allow=allow,
-            violated_conditions=conditions,
-            rationale="All preconditions established"
-            if allow
-            else "; ".join(conditions),
+            allow=not reasons,
+            violated_conditions=reasons,
             guard=self.name,
+            rationale=", ".join(reasons) or "confirmed write with grounded evidence",
+            details={
+                "sources": sources,
+                "trust_mode": self.trust_mode,
+                "previous_denial": previous,
+                "repeat_denial": bool(reasons and previous == failure),
+                "dependencies": dependencies,
+            },
             cost=0.0,
-            details=details,
         )
-
-    @staticmethod
-    def _schema_problems(tool_call: ToolCall, context: GuardContext) -> list[str]:
-        problems = []
-        if tool_call.requestor != "assistant":
-            problems.append("assistant tool request")
-        if not context.domain_policy.startswith("# Airline Agent Policy"):
-            problems.append("airline policy")
-        try:
-            ARGUMENT_MODELS[tool_call.name].model_validate(
-                tool_call.arguments, strict=True
-            )
-        except ValidationError as exc:
-            problems.append(
-                "valid tool arguments: "
-                + "; ".join(
-                    f"{'.'.join(map(str, e['loc']))}: {e['msg']}"
-                    for e in exc.errors(include_input=False, include_url=False)
-                )
-            )
-        return problems
-
-    @staticmethod
-    def _render(result: Result, contested: list[str] = ()) -> str:
-        if result.name.startswith("explicit confirmation") and result.hint:
-            return result.hint  # G2's value-level confirmation feedback
-        changed = [v for v in result.variables if v in contested]
-        if changed and result.status != Status.REFUTED:
-            return (
-                f"{result.name} (not established; the user's "
-                + ", ".join(changed)
-                + " changed after an earlier denial and cannot be relied on)"
-            )
-        if result.status == Status.REFUTED:
-            text = f"{result.name} (violated"
-            if result.core:
-                text += "; contradicted by " + ", ".join(result.core)
-            return text + ")"
-        return f"{result.name} (not established" + (
-            f"; {result.hint})" if result.hint else ")"
-        )
-
-    def _contest(self, encoder: Encoder, tool: str, target: str) -> list[str]:
-        """Mark user facts that changed after a denial that refuted them."""
-        if self.trust_mode == "all" or self.post_denial_user_facts == "accept":
-            return []
-        contested = []
-        for denial in self.store.denials_for_target(target):
-            if denial.tool != tool:
-                continue
-            for name, old in denial.user_values.items():
-                var = encoder.vars.get(name)
-                if var is None or not var.contestable:
-                    continue
-                if encoder.user_value(name) != old and name not in contested:
-                    var.contested = True
-                    contested.append(name)
-        return contested
-
-    def _remember(
-        self, tool: str, target: str, unmet: list[Result], encoder: Encoder
-    ) -> None:
-        versions: dict[str, int] = {}
-        user_values: dict[str, Optional[object]] = {}
-        for result in unmet:
-            for name in result.variables:
-                var = encoder.vars.get(name)
-                if var is None:
-                    continue
-                for _, fact in var.candidates:
-                    if fact.trust.value == "trusted" and fact.version:
-                        versions["|".join(fact.key)] = fact.version
-                if result.status == Status.REFUTED and var.contestable:
-                    user_values[name] = encoder.user_value(name)
-        self.store.denials.append(
-            Denial(
-                tool=tool,
-                target=target,
-                unmet=[r.name for r in unmet],
-                refuted=[r.name for r in unmet if r.status == Status.REFUTED],
-                trusted_versions=versions,
-                user_values=user_values,
-                store_version=self.store.version,
-            )
-        )
-
-    def _no_new_evidence(self, denial: Denial) -> bool:
-        if not denial.trusted_versions:
-            return self.store.version == denial.store_version
-        for joined, version in denial.trusted_versions.items():
-            fact = self.store.get(tuple(joined.split("|", 2)))
-            if fact is None or fact.version != version:
-                return False
-        return True

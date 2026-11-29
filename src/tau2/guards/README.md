@@ -24,8 +24,8 @@ success rate or zero false blocks on unrestricted natural-language dialogues.
 
 ## G3 stateful provenance guard
 
-See [G3.md](G3.md) for the fact store, trust rules, z3 encoding, options and
-the testing handoff. Airline only.
+Airline and Retail use the same G3 monitor. See [G3.md](G3.md) for the
+read-evidence and write-approval protocol and the trust-all comparison.
 
 Experiment scripts, results and audits: `src/experiments/guards/README.md`.
 

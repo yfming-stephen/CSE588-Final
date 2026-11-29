@@ -232,7 +232,8 @@ def run_rules(
                     "violated_conditions": verdict.violated_conditions,
                     "rationale": verdict.rationale,
                     "checks": (verdict.details or {}).get("checks")
-                    or (verdict.details or {}).get("preconditions"),
+                    or (verdict.details or {}).get("preconditions")
+                    or (verdict.details or {}).get("sources"),
                     "latency_seconds": time.perf_counter() - start,
                     "cost": 0.0,
                 }
@@ -261,7 +262,7 @@ def main() -> None:
     args = p.parse_args()
     if args.repeats < 1:
         p.error("--repeats must be positive")
-    if args.guard != "g1" and args.domain != "airline":
+    if args.guard == "g2" and args.domain != "airline":
         p.error(f"{args.guard} currently supports airline only")
 
     env = build_environment(args.domain)
