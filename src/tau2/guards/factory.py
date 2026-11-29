@@ -32,6 +32,7 @@ from tau2.guards.llm_judge import (
 from tau2.guards.retail_dialogue import CONFIRMATION_INSTRUCTION
 from tau2.guards.retail_rules import RetailRuleGuard
 from tau2.guards.rule_based import rule_guard_for_policy
+from tau2.guards.provenance import INSTRUCTIONS, ProvenanceGuard
 
 GUARD_ARG_PREFIX = "guard_"
 
@@ -117,4 +118,33 @@ def create_g2_agent(tools, domain_policy, *, mode: BlockMode | str, **kwargs):
 
 G2_AGENT_FACTORIES: dict[str, Callable] = {
     f"g2_{mode.value}": partial(create_g2_agent, mode=mode) for mode in BlockMode
+}
+
+
+def create_g3_agent(tools, domain_policy, *, mode: BlockMode | str, **kwargs):
+    """Create a domain-independent stateful provenance guard."""
+    agent_args, opts = split_guard_args(kwargs.get("llm_args"))
+    inner = LLMAgent(
+        tools=tools,
+        domain_policy=domain_policy + "\n" + INSTRUCTIONS,
+        llm=kwargs.get("llm"),
+        llm_args=agent_args,
+    )
+    guard = ProvenanceGuard(
+        trust_mode=opts.pop("trust_mode", "provenance"),
+    )
+    max_replans = opts.pop("max_replans", 3)
+    if opts:
+        raise ValueError(f"Unknown G3 guard options: {sorted(opts)}")
+    return GuardedAgent(
+        inner=inner,
+        guard=guard,
+        mode=mode,
+        max_replans=max_replans,
+        on_guard_error="block",
+    )
+
+
+G3_AGENT_FACTORIES: dict[str, Callable] = {
+    f"g3_{mode.value}": partial(create_g3_agent, mode=mode) for mode in BlockMode
 }

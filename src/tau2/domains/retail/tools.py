@@ -377,7 +377,7 @@ class RetailTools(ToolKitBase):  # Tools
         item = self._get_item(item_id)
         return item
 
-    @is_tool(ToolType.READ)
+    @is_tool(ToolType.READ, record_key="user_id")
     def get_user_details(self, user_id: str) -> User:
         """Get the details of a user, including their orders.
 
@@ -621,7 +621,7 @@ class RetailTools(ToolKitBase):  # Tools
 
         return order
 
-    @is_tool(ToolType.WRITE)
+    @is_tool(ToolType.WRITE, record_key="user_id", writes_fields=("address",))
     def modify_user_address(
         self,
         user_id: str,

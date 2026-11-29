@@ -11,6 +11,7 @@ from tau2.guards.base import (
 )
 from tau2.guards.llm_judge import DEFAULT_GUARD_LLM, LLMJudgeGuard
 from tau2.guards.retail_rules import RetailRuleGuard
+from tau2.guards.provenance import ProvenanceGuard
 from tau2.guards.rule_based import AirlineRuleGuard
 
 __all__ = [
@@ -24,5 +25,6 @@ __all__ = [
     "GuardedAgentState",
     "LLMJudgeGuard",
     "RetailRuleGuard",
+    "ProvenanceGuard",
     "is_mutating_tool",
 ]
