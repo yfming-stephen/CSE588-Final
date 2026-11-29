@@ -1,6 +1,7 @@
 """Domain-independent provenance checks for state-changing tool calls."""
 
 import json
+import re
 
 import z3
 
@@ -21,14 +22,87 @@ tool, arguments, evidence. Evidence is a nonempty list. Each entry has keys
 read (the read tool name), query (its exact argument object), path (a list of
 field names or array indices in its JSON result), and value (the expected
 scalar at that path). Cite a record fact independent of the read arguments.
-The read and write must share a named target argument with the same value.
-Request an explicit 'yes' and then call the approved tool with those exact
+Each cited read must share a named target argument with the write, with the
+same value. You may consult other reads to look up exact identifiers without
+listing them as target evidence.
+Propose one write per confirmation. Use registered tool names and exact IDs
+from backend records. Do not infer IDs from display labels or partial numbers.
+Ask for confirmation before the JSON. If the reply changes the request or
+adds a separate request, clarify and present the single write again.
+After a block, verify the identifiers, read fresh target evidence, and ask
+again before retrying. Request an explicit 'yes' and then call the approved tool with those exact
 arguments. Refresh any affected evidence after a write or failed read.
 """
 
 
 def canonical(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def consent_text(text):
+    return " ".join(text.lower().split()).translate(
+        str.maketrans({"“": '"', "”": '"', "’": "'"})
+    )
+
+
+def parse_offer(content, tools):
+    if content.count(HEADER) != 1:
+        return None
+    payload = content.partition(HEADER)[2].lstrip()
+    try:
+        offer, end = json.JSONDecoder().raw_decode(payload)
+    except ValueError:
+        return None
+    if not isinstance(offer, dict) or not isinstance(offer.get("tool"), str):
+        return None
+
+    def registered_name(name):
+        if name not in tools and name.startswith("functions."):
+            bare = name.removeprefix("functions.")
+            if bare in tools:
+                return bare
+        return name
+
+    name = registered_name(offer["tool"])
+    if name not in tools or not is_mutating_tool(tools[name]):
+        return None
+    offer["tool"] = name
+    # Only a neutral confirmation prompt may follow the object. Additional
+    # instructions, qualifications or a second proposal are ambiguous.
+    action = re.escape(name.split("_")[0])
+    suffix = consent_text(payload[end:])
+    if suffix and not re.fullmatch(
+        rf'please (?:confirm|reply "yes" to authorize this (?:action|write|{action}))'
+        r"(?: and i'll process it right away)?[.!]?",
+        suffix,
+    ):
+        return None
+    evidence = offer.get("evidence")
+    if not isinstance(evidence, list):
+        return None
+    for fact in evidence:
+        if isinstance(fact, dict) and isinstance(fact.get("read"), str):
+            fact["read"] = registered_name(fact["read"])
+    return offer
+
+
+def confirms_offer(content, offer):
+    if offer is None:
+        return False
+    # Match the entire reply, so conditions, corrections, negations and
+    # additional requests cannot be mistaken for unconditional consent.
+    action = re.escape(offer["tool"].split("_")[0])
+    approval = (
+        rf"(?:yes|(?:yes[,!.]? )?(?:i confirm|do it|please proceed|go ahead|"
+        rf"i authorize (?:this|the) (?:action|write|{action}) as described))"
+    )
+    return bool(
+        re.fullmatch(
+            approval
+            + r"(?:[.!] please go ahead and process it)?(?:[.!] thank you)?[.!]?",
+            consent_text(content),
+        )
+    )
 
 
 def leaves(value):
@@ -43,7 +117,7 @@ def leaves(value):
 
 
 class ProvenanceGuard(Guard):
-    name = "g3_domain_independent_v3"
+    name = "g3_domain_independent_v4"
     remember_denials = True
 
     def __init__(self, trust_mode="provenance"):
@@ -106,12 +180,9 @@ class ProvenanceGuard(Guard):
         previous_offer = self.offer
         self.offer = self.approved = None
         if isinstance(message, UserMessage):
-            if not message.tool_calls and (message.content or "").strip().lower() in {
-                "yes",
-                "yes.",
-                "i confirm",
-                "i confirm.",
-            }:
+            if not message.tool_calls and confirms_offer(
+                message.content or "", previous_offer
+            ):
                 self.approved = previous_offer
         elif isinstance(message, AssistantMessage):
             for call in message.tool_calls or []:
@@ -126,12 +197,7 @@ class ProvenanceGuard(Guard):
                 else:
                     self.reads.pop((call.name, canonical(call.arguments)), None)
             if not message.tool_calls:
-                _, marker, payload = (message.content or "").rpartition(HEADER)
-                if marker:
-                    try:
-                        self.offer = json.loads(payload)
-                    except ValueError:
-                        pass
+                self.offer = parse_offer(message.content or "", tools)
         elif isinstance(message, (MultiToolMessage, ToolMessage)):
             results = (
                 message.tool_messages

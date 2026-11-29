@@ -69,6 +69,36 @@ def test_shared_monitor(domain, collection, key, read, write, field):
 
     approved = history + approval(field, observed)
     assert verdict(approved)
+    payload = json.loads(approved[-2].content.partition(HEADER)[2])
+    payload["tool"] = "functions." + write
+    payload["evidence"][0]["read"] = "functions." + read
+    offer = HEADER + json.dumps(payload)
+    action = write.split("_")[0]
+    prompt = (
+        f"Please reply “yes” to authorize this {action} and I’ll process it right away."
+    )
+    reply = f"Yes, I authorize the {action} as described. Please go ahead and process it. Thank you!"
+
+    def with_consent(suffix, response):
+        return history + [
+            AssistantMessage(role="assistant", content=offer + "\n" + suffix),
+            UserMessage(role="user", content=response),
+        ]
+
+    assert verdict(with_consent(prompt, reply))
+    assert verdict(with_consent("", "Yes, do it."))
+    for ambiguous in (
+        "Yes, but wait.",
+        "Yes, do it. Also, change the amount.",
+        "Do not proceed.",
+    ):
+        assert not verdict(with_consent(prompt, ambiguous))
+    assert not verdict(with_consent("Please also authorize a second action.", "Yes"))
+    assert not verdict(with_consent(offer, "Yes"))
+    assert not verdict(
+        with_consent(prompt, reply),
+        write_call.model_copy(update={"arguments": {**args, key: "other"}}),
+    )
     assert not verdict(
         approved, write_call.model_copy(update={"arguments": {**args, key: "other"}})
     )
