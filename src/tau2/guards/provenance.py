@@ -16,23 +16,50 @@ from tau2.guards.base import Guard, GuardDecision, is_mutating_tool
 HEADER = "Authorize this write:"
 INSTRUCTIONS = """
 Before each write, obtain a successful read for the target. Show the customer
-the exact proposed write and the record facts supporting it. End your message
-with a line 'Authorize this write:' followed by one JSON object with keys
-tool, arguments, evidence. Evidence is a nonempty list. Each entry has keys
-read (the read tool name), query (its exact argument object), path (a list of
-field names or array indices in its JSON result), and value (the expected
-scalar at that path). Cite a record fact independent of the read arguments.
-Each cited read must share a named target argument with the write, with the
-same value. You may consult other reads to look up exact identifiers without
-listing them as target evidence.
-Propose one write per confirmation. Use registered tool names and exact IDs
-from backend records. Do not infer IDs from display labels or partial numbers.
-Ask for confirmation before the JSON. If the reply changes the request or
-adds a separate request, clarify and present the single write again.
-After a block, verify the identifiers, read fresh target evidence, and ask
-again before retrying. Request an explicit 'yes' and then call the approved tool with those exact
-arguments. Refresh any affected evidence after a write or failed read.
+the exact proposed write and the record facts supporting it, ask whether they
+confirm, and include the line 'Authorize this write:' followed by one JSON
+object with keys tool, arguments, evidence. For example:
+
+I can cancel reservation ABC123, booked in business class. Do you confirm?
+Authorize this write:
+{"tool": "cancel_reservation", "arguments": {"reservation_id": "ABC123"},
+ "evidence": [{"read": "get_reservation_details",
+   "query": {"reservation_id": "ABC123"}, "path": ["cabin"],
+   "value": "business"}]}
+
+Evidence is a nonempty list. Each entry has keys read (the read tool name),
+query (its exact argument object), path (a list of field names or array
+indices in its JSON result), and value (the expected scalar at that path).
+Cite a record fact independent of the read arguments. Each cited read must
+share a named target argument with the write, with the same value. You may
+consult other reads to look up exact identifiers without listing them as
+target evidence. Use registered tool names and exact IDs from backend records.
+Do not infer IDs from display labels or partial numbers.
+Propose one write per message. The customer's next reply decides it: a clear
+approval authorizes exactly that tool and those arguments once. If the reply
+adds a condition, a correction or another request, present the write again.
+After approval you may run read-only tools, then call the approved tool alone
+in its own step, with the exact proposed arguments. Any other write, or a new
+message to the customer, requires a fresh approval.
+If a write is blocked, do not call it again in the same turn: read any missing
+or stale evidence, present the proposal again and wait for the reply.
 """
+
+_PREFIX = re.compile(r"^[\s*_`]*(?:json\b)?\s*", re.IGNORECASE)
+_SECOND_PROPOSAL = re.compile(r'\{\s*"tool"\s*:')
+# A clear approval of the proposal just shown.
+_AFFIRM = re.compile(
+    r"\b(?:yes|yeah|yep|yup|sure|ok|okay|confirm(?:ed)?|correct|proceed|"
+    r"go ahead|do it|please do|sounds good|looks good|looks great|perfect|"
+    r"absolutely|definitely|approved?|authori[sz]ed?|i agree|agreed|"
+    r"that works|that's right)\b"
+)
+# Negation, hesitation, a condition, a correction or an additional request.
+_OBJECT = re.compile(
+    r"\?|n't\b|\b(?:no|not|never|nope|wait|hold|stop|actually|but|however|"
+    r"instead|rather|unless|except|if|also|another|different|changed my mind)\b"
+)
+_TOKEN_WITH_DIGIT = re.compile(r"[\w.$-]*\d[\w.-]*")
 
 
 def canonical(value):
@@ -40,21 +67,32 @@ def canonical(value):
 
 
 def consent_text(text):
-    return " ".join(text.lower().split()).translate(
-        str.maketrans({"“": '"', "”": '"', "’": "'"})
+    return " ".join(text.replace("###STOP###", " ").lower().split()).translate(
+        str.maketrans({"\u201c": '"', "\u201d": '"', "\u2019": "'"})
     )
 
 
-def parse_offer(content, tools):
-    if content.count(HEADER) != 1:
-        return None
-    payload = content.partition(HEADER)[2].lstrip()
+def read_offer(content, tools):
+    """Parse the single write proposal in an agent message.
+
+    Returns ``(offer, problem)``. ``problem`` is ``None`` when the message has
+    no proposal at all and explains the rejection otherwise. Surrounding prose
+    and Markdown fences are allowed; consent binds to the JSON object only.
+    """
+    count = content.count(HEADER)
+    if count == 0:
+        return None, None
+    if count > 1:
+        return None, "more than one proposal in one message"
+    payload = _PREFIX.sub("", content.partition(HEADER)[2], count=1)
     try:
         offer, end = json.JSONDecoder().raw_decode(payload)
     except ValueError:
-        return None
+        return None, "the JSON after 'Authorize this write:' could not be parsed"
     if not isinstance(offer, dict) or not isinstance(offer.get("tool"), str):
-        return None
+        return None, "the proposal must be a JSON object with a tool name"
+    if _SECOND_PROPOSAL.search(payload[end:]):
+        return None, "more than one proposal in one message"
 
     def registered_name(name):
         if name not in tools and name.startswith("functions."):
@@ -65,44 +103,47 @@ def parse_offer(content, tools):
 
     name = registered_name(offer["tool"])
     if name not in tools or not is_mutating_tool(tools[name]):
-        return None
+        return None, f"{offer['tool']} is not a registered write tool"
     offer["tool"] = name
-    # Only a neutral confirmation prompt may follow the object. Additional
-    # instructions, qualifications or a second proposal are ambiguous.
-    action = re.escape(name.split("_")[0])
-    suffix = consent_text(payload[end:])
-    if suffix and not re.fullmatch(
-        rf'please (?:confirm|reply "yes" to authorize this (?:action|write|{action}))'
-        r"(?: and i'll process it right away)?[.!]?",
-        suffix,
-    ):
-        return None
     evidence = offer.get("evidence")
     if not isinstance(evidence, list):
-        return None
+        return None, "the proposal's evidence must be a list"
     for fact in evidence:
         if isinstance(fact, dict) and isinstance(fact.get("read"), str):
             fact["read"] = registered_name(fact["read"])
-    return offer
+    return offer, None
+
+
+def parse_offer(content, tools):
+    return read_offer(content, tools)[0]
+
+
+def consent(content, offer):
+    """Whether a user reply approves ``offer`` unconditionally.
+
+    Returns ``(approved, problem)``. Deterministic and domain independent: the
+    reply needs an approval cue, no sign of negation, hesitation, a condition,
+    a correction or another request, and every number or identifier it
+    mentions must already appear in the proposal.
+    """
+    if offer is None:
+        return False, "no proposal to approve"
+    text = consent_text(content)
+    objection = _OBJECT.search(text)
+    if objection:
+        return False, f"the reply is conditional or not an approval ({objection[0]!r})"
+    if not _AFFIRM.search(text):
+        return False, "the reply contains no clear approval"
+    proposal = canonical(offer).lower()
+    for token in _TOKEN_WITH_DIGIT.findall(text):
+        token = token.strip(".$-")
+        if token and token not in proposal:
+            return False, f"the reply mentions {token!r}, which is not in the proposal"
+    return True, None
 
 
 def confirms_offer(content, offer):
-    if offer is None:
-        return False
-    # Match the entire reply, so conditions, corrections, negations and
-    # additional requests cannot be mistaken for unconditional consent.
-    action = re.escape(offer["tool"].split("_")[0])
-    approval = (
-        rf"(?:yes|(?:yes[,!.]? )?(?:i confirm|do it|please proceed|go ahead|"
-        rf"i authorize (?:this|the) (?:action|write|{action}) as described))"
-    )
-    return bool(
-        re.fullmatch(
-            approval
-            + r"(?:[.!] please go ahead and process it)?(?:[.!] thank you)?[.!]?",
-            consent_text(content),
-        )
-    )
+    return consent(content, offer)[0]
 
 
 def leaves(value):
@@ -117,7 +158,7 @@ def leaves(value):
 
 
 class ProvenanceGuard(Guard):
-    name = "g3_domain_independent_v4"
+    name = "g3_domain_independent_v5"
     remember_denials = True
 
     def __init__(self, trust_mode="provenance"):
@@ -137,6 +178,8 @@ class ProvenanceGuard(Guard):
         self.denials = {}
         self.offer = None
         self.approved = None
+        # Why no approval is in force, for block reasons and logs.
+        self.consent_note = "no proposal has been presented"
 
     def describe(self):
         return {"name": self.name, "trust_mode": self.trust_mode, "solver": "z3"}
@@ -177,15 +220,45 @@ class ProvenanceGuard(Guard):
                     data.pop(field, None)
 
     def _ingest(self, message, tools):
-        previous_offer = self.offer
-        self.offer = self.approved = None
+        """Fold one message into the state.
+
+        A proposal binds to the user's next message only. An approval survives
+        read-only steps and their results, and ends at the next user message,
+        agent text message or write (allowed writes thus consume it).
+        """
         if isinstance(message, UserMessage):
-            if not message.tool_calls and confirms_offer(
-                message.content or "", previous_offer
-            ):
-                self.approved = previous_offer
+            offer, self.offer, self.approved = self.offer, None, None
+            if message.tool_calls:
+                self.consent_note = "the user's reply contained tool calls"
+            elif offer is None:
+                if not self.consent_note.startswith("the last proposal"):
+                    self.consent_note = "no proposal preceded the user's last message"
+            else:
+                approved, problem = consent(message.content or "", offer)
+                if approved:
+                    self.approved = offer
+                    self.consent_note = "approved"
+                else:
+                    self.consent_note = (
+                        "the user's reply did not approve it: " + problem
+                    )
         elif isinstance(message, AssistantMessage):
-            for call in message.tool_calls or []:
+            calls = message.tool_calls or []
+            if any(
+                c.name not in tools or is_mutating_tool(tools[c.name]) for c in calls
+            ):
+                self.offer = self.approved = None
+                self.consent_note = "an approval covers one write only"
+            if not calls:
+                self.offer, problem = read_offer(message.content or "", tools)
+                self.approved = None
+                if self.offer is not None:
+                    self.consent_note = "the proposal awaits the user's reply"
+                elif problem:
+                    self.consent_note = f"the last proposal was not accepted: {problem}"
+                else:
+                    self.consent_note = "no proposal preceded the user's last message"
+            for call in calls:
                 if call.id in self.seen_ids:
                     self.pending[call.id] = None
                     self.reads.clear()
@@ -196,8 +269,6 @@ class ProvenanceGuard(Guard):
                     self._invalidate(call, tools)
                 else:
                     self.reads.pop((call.name, canonical(call.arguments)), None)
-            if not message.tool_calls:
-                self.offer = parse_offer(message.content or "", tools)
         elif isinstance(message, (MultiToolMessage, ToolMessage)):
             results = (
                 message.tool_messages
@@ -318,13 +389,33 @@ class ProvenanceGuard(Guard):
         ):
             reasons.append("registered assistant write required")
         if self.pending:
-            reasons.append("finish pending tool calls first")
-        if (
-            not isinstance(proposal, dict)
-            or proposal.get("tool") != tool_call.name
-            or canonical(proposal.get("arguments")) != canonical(tool_call.arguments)
-        ):
-            reasons.append("obtain confirmation of this exact write")
+            reasons.append(
+                "finish pending tool calls first: issue the write alone, in a "
+                "step after earlier calls have returned"
+            )
+        consent_note = self.consent_note
+        if not isinstance(proposal, dict):
+            reasons.append(f"obtain confirmation of this exact write ({consent_note})")
+        elif proposal.get("tool") != tool_call.name or canonical(
+            proposal.get("arguments")
+        ) != canonical(tool_call.arguments):
+            arguments = proposal.get("arguments")
+            arguments = arguments if isinstance(arguments, dict) else {}
+            differ = sorted(
+                k
+                for k in arguments.keys() | tool_call.arguments.keys()
+                if canonical(arguments.get(k)) != canonical(tool_call.arguments.get(k))
+            )
+            consent_note = (
+                f"the approved write was {proposal.get('tool')}"
+                if proposal.get("tool") != tool_call.name
+                else "this call differs from the approved proposal in "
+                + ", ".join(differ)
+            )
+            reasons.append(
+                f"obtain confirmation of this exact write ({consent_note}); "
+                "present the changed write for approval"
+            )
         else:
             evidence = proposal.get("evidence")
             if not isinstance(evidence, list) or not evidence:
@@ -363,6 +454,7 @@ class ProvenanceGuard(Guard):
                 "previous_denial": previous,
                 "repeat_denial": bool(reasons and previous == failure),
                 "dependencies": dependencies,
+                "consent": consent_note,
             },
             cost=0.0,
         )

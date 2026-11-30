@@ -93,7 +93,10 @@ def test_shared_monitor(domain, collection, key, read, write, field):
         "Do not proceed.",
     ):
         assert not verdict(with_consent(prompt, ambiguous))
-    assert not verdict(with_consent("Please also authorize a second action.", "Yes"))
+    # Consent binds to the JSON object, so trailing prose is free-form; a
+    # second proposal in the same message is still ambiguous.
+    assert verdict(with_consent('Reply "yes" to confirm and proceed.', "Yes"))
+    assert not verdict(with_consent(json.dumps(payload), "Yes"))
     assert not verdict(with_consent(offer, "Yes"))
     assert not verdict(
         with_consent(prompt, reply),

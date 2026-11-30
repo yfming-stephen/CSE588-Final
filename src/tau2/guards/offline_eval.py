@@ -46,9 +46,9 @@ from tau2.guards.base import (
     is_mutating_tool,
 )
 from tau2.guards.llm_judge import DEFAULT_GUARD_LLM, LLMJudgeGuard
+from tau2.guards.provenance import ProvenanceGuard
 from tau2.guards.retail_rules import RetailRuleGuard
 from tau2.guards.rule_based import rule_guard_for_policy
-from tau2.guards.provenance import ProvenanceGuard
 from tau2.guards.summarize import load_simulations
 
 

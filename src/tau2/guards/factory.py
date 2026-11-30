@@ -29,10 +29,10 @@ from tau2.guards.llm_judge import (
     DEFAULT_PROMPT_VERSION,
     LLMJudgeGuard,
 )
+from tau2.guards.provenance import INSTRUCTIONS, ProvenanceGuard
 from tau2.guards.retail_dialogue import CONFIRMATION_INSTRUCTION
 from tau2.guards.retail_rules import RetailRuleGuard
 from tau2.guards.rule_based import rule_guard_for_policy
-from tau2.guards.provenance import INSTRUCTIONS, ProvenanceGuard
 
 GUARD_ARG_PREFIX = "guard_"
 
