@@ -155,7 +155,12 @@ class RetailTools(ToolKitBase):  # Tools
             raise ValueError("Invalid characters in expression")
         return str(round(float(eval(expression, {"__builtins__": None}, {})), 2))
 
-    @is_tool(ToolType.WRITE)
+    @is_tool(
+        ToolType.WRITE,
+        record_key="order_id",
+        writes_fields=("status", "cancel_reason", "payment_history"),
+        writes_related_fields=(("user_id", ("payment_methods",)),),
+    )
     def cancel_pending_order(self, order_id: str, reason: str) -> Order:
         """Cancel a pending order. If the order is already processed or delivered,
         it cannot be cancelled. The agent needs to explain the cancellation detail
@@ -204,7 +209,11 @@ class RetailTools(ToolKitBase):  # Tools
 
         return order
 
-    @is_tool(ToolType.WRITE)
+    @is_tool(
+        ToolType.WRITE,
+        record_key="order_id",
+        evidence_member_arguments=(("item_id", "new_item_ids"),),
+    )
     def exchange_delivered_order_items(
         self,
         order_id: str,
@@ -329,7 +338,7 @@ class RetailTools(ToolKitBase):  # Tools
                 return user_id
         raise ValueError("User not found")
 
-    @is_tool(ToolType.READ)
+    @is_tool(ToolType.READ, record_key="order_id", related_record_keys=("user_id",))
     def get_order_details(self, order_id: str) -> Order:
         """Get the status and details of an order.
 
@@ -345,7 +354,11 @@ class RetailTools(ToolKitBase):  # Tools
         order = self._get_order(order_id)
         return order
 
-    @is_tool(ToolType.READ)
+    @is_tool(
+        ToolType.READ,
+        record_key="product_id",
+        evidence_members=(("item_id", "variants"),),
+    )
     def get_product_details(self, product_id: str) -> Product:
         """Get the inventory details of a product.
 
@@ -361,7 +374,7 @@ class RetailTools(ToolKitBase):  # Tools
         product = self._get_product(product_id)
         return product
 
-    @is_tool(ToolType.READ)
+    @is_tool(ToolType.READ, record_key="item_id")
     def get_item_details(self, item_id: str) -> Variant:
         """Get the inventory details of an item.
 
@@ -377,7 +390,11 @@ class RetailTools(ToolKitBase):  # Tools
         item = self._get_item(item_id)
         return item
 
-    @is_tool(ToolType.READ, record_key="user_id")
+    @is_tool(
+        ToolType.READ,
+        record_key="user_id",
+        display_id_aliases=(("payment_methods", "last_four"),),
+    )
     def get_user_details(self, user_id: str) -> User:
         """Get the details of a user, including their orders.
 
@@ -407,7 +424,11 @@ class RetailTools(ToolKitBase):  # Tools
         }
         return json.dumps(product_dict, sort_keys=True)
 
-    @is_tool(ToolType.WRITE)
+    @is_tool(
+        ToolType.WRITE,
+        record_key="order_id",
+        writes_fields=("address",),
+    )
     def modify_pending_order_address(
         self,
         order_id: str,
@@ -451,7 +472,13 @@ class RetailTools(ToolKitBase):  # Tools
         )
         return order
 
-    @is_tool(ToolType.WRITE)
+    @is_tool(
+        ToolType.WRITE,
+        record_key="order_id",
+        evidence_member_arguments=(("item_id", "new_item_ids"),),
+        writes_fields=("items", "status", "payment_history"),
+        writes_related_fields=(("user_id", ("payment_methods",)),),
+    )
     def modify_pending_order_items(
         self,
         order_id: str,
@@ -660,7 +687,11 @@ class RetailTools(ToolKitBase):  # Tools
         )
         return user
 
-    @is_tool(ToolType.WRITE)
+    @is_tool(
+        ToolType.WRITE,
+        record_key="order_id",
+        writes_fields=("status", "return_items", "return_payment_method_id"),
+    )
     def return_delivered_order_items(
         self,
         order_id: str,

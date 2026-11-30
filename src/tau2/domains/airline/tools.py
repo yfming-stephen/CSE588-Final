@@ -183,7 +183,7 @@ class AirlineTools(ToolKitBase):  # Tools
             )
         return payment
 
-    @is_tool(ToolType.WRITE)
+    @is_tool(ToolType.WRITE, record_key="user_id")
     def book_reservation(
         self,
         user_id: str,
@@ -335,7 +335,11 @@ class AirlineTools(ToolKitBase):  # Tools
             raise ValueError("Invalid characters in expression")
         return str(round(float(eval(expression, {"__builtins__": None}, {})), 2))
 
-    @is_tool(ToolType.WRITE)
+    @is_tool(
+        ToolType.WRITE,
+        record_key="reservation_id",
+        writes_fields=("payment_history", "status"),
+    )
     def cancel_reservation(self, reservation_id: str) -> Reservation:
         """
         Cancel the whole reservation.
@@ -367,7 +371,7 @@ class AirlineTools(ToolKitBase):  # Tools
         logger.warning("Seats release not implemented for cancellation!!!")
         return reservation
 
-    @is_tool(ToolType.READ, record_key="reservation_id")
+    @is_tool(ToolType.READ, record_key="reservation_id", related_record_keys=("user_id",))
     def get_reservation_details(self, reservation_id: str) -> Reservation:
         """
         Get the details of a reservation.
@@ -383,7 +387,11 @@ class AirlineTools(ToolKitBase):  # Tools
         """
         return self._get_reservation(reservation_id)
 
-    @is_tool(ToolType.READ)
+    @is_tool(
+        ToolType.READ,
+        record_key="user_id",
+        display_id_aliases=(("payment_methods", "last_four"),),
+    )
     def get_user_details(self, user_id: str) -> User:
         """
         Get the details of a user, including their reservations.
@@ -544,7 +552,12 @@ class AirlineTools(ToolKitBase):  # Tools
         """
         return "Transfer successful"
 
-    @is_tool(ToolType.WRITE)
+    @is_tool(
+        ToolType.WRITE,
+        record_key="reservation_id",
+        writes_fields=("payment_history", "total_baggages", "nonfree_baggages"),
+        writes_related_fields=(("user_id", ("payment_methods",)),),
+    )
     def update_reservation_baggages(
         self,
         reservation_id: str,
@@ -588,7 +601,12 @@ class AirlineTools(ToolKitBase):  # Tools
 
         return reservation
 
-    @is_tool(ToolType.WRITE)
+    @is_tool(
+        ToolType.WRITE,
+        record_key="reservation_id",
+        writes_fields=("payment_history", "flights", "cabin"),
+        writes_related_fields=(("user_id", ("payment_methods",)),),
+    )
     def update_reservation_flights(
         self,
         reservation_id: str,

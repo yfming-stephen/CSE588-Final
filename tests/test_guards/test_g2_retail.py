@@ -331,7 +331,30 @@ def test_confirmation_is_exact_and_can_only_be_used_once(env):
         },
     )
     messages = history(env, call)
+
+    payload = {"name": "functions." + call.name, "arguments": call.arguments}
+    fenced = (
+        PROPOSAL_HEADER
+        + "\n```json\n"
+        + json.dumps(payload, indent=2)
+        + '\n```\nReply "yes" to confirm and proceed.'
+    )
+    pretty = messages[:-2] + [
+        AssistantMessage(role="assistant", content=fenced),
+        UserMessage(role="user", content="Yes, please go ahead and make the change."),
+    ]
+    assert verdict(env, call, pretty).allow
+    for reply in [
+        "Thanks!",
+        "Yes, but wait.",
+        "Please",
+        "Yes, change the ZIP instead.",
+    ]:
+        assert not verdict(
+            env, call, pretty[:-1] + [UserMessage(role="user", content=reply)]
+        ).allow
     other = call.model_copy(update={"arguments": {**call.arguments, "zip": "48105"}})
+    assert not verdict(env, other, pretty).allow
     assert not verdict(env, other, messages).allow
     assert not verdict(
         env, call, history(env, call, consent="Yes, but change the ZIP.")

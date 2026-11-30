@@ -1,9 +1,9 @@
 """Bind retail consent to one exact, user-visible write proposal."""
 
 import json
-import re
 
 from tau2.data_model.message import AssistantMessage, Message, ToolCall, UserMessage
+from tau2.guards.consent import confirms_write, read_proposal
 from tau2.guards.retail_evidence import WRITE_TOOLS
 
 PROPOSAL_HEADER = "Please confirm this retail action:"
@@ -17,30 +17,6 @@ CONFIRMATION_INSTRUCTION = (
     "Wait for the customer to explicitly confirm. If they revise any detail, "
     "show a new proposal and wait for a new confirmation."
 )
-_CONFIRMATION = re.compile(
-    r"(?:yes|confirmed|i confirm|sure|absolutely|go ahead|please proceed)"
-    r"(?:(?:[\s,.!]+)(?:please|go ahead|proceed|i confirm|i agree|"
-    r"that's correct|that is correct|do it|sounds good|thank you|thanks))*[\s.!]*",
-    re.IGNORECASE,
-)
-
-
-def _unique_fields(pairs: list[tuple[str, object]]) -> dict:
-    fields = dict(pairs)
-    if len(fields) != len(pairs):
-        raise ValueError("duplicate field in proposed action")
-    return fields
-
-
-def _parse_proposal(content: str) -> dict | None:
-    lines = content.strip().splitlines()
-    if len(lines) != 2 or lines[0].strip().casefold() != PROPOSAL_HEADER.casefold():
-        return None
-    try:
-        value = json.loads(lines[1], object_pairs_hook=_unique_fields)
-    except ValueError:
-        return None
-    return value if isinstance(value, dict) else None
 
 
 def confirmed_action(transcript: list[Message], call: ToolCall) -> bool:
@@ -51,15 +27,24 @@ def confirmed_action(transcript: list[Message], call: ToolCall) -> bool:
         if isinstance(message, UserMessage):
             reply = (message.content or "").strip().replace("’", "'")
             approved = bool(
-                _CONFIRMATION.fullmatch(reply)
-                and previous == {"name": call.name, "arguments": call.arguments}
+                not message.tool_calls
+                and confirms_write(reply, call.name, call.arguments)
+                and previous is not None
+                and json.dumps(previous, sort_keys=True)
+                == json.dumps(
+                    {"name": call.name, "arguments": call.arguments}, sort_keys=True
+                )
             )
             previous = None
         elif isinstance(message, AssistantMessage):
             if message.content and message.content.strip():
                 previous = (
-                    _parse_proposal(message.content) if not message.tool_calls else None
+                    read_proposal(message.content, PROPOSAL_HEADER, "name")
+                    if not message.tool_calls
+                    else None
                 )
+                if previous and previous["name"].startswith("functions."):
+                    previous["name"] = previous["name"].removeprefix("functions.")
                 approved = False
             if any(c.name in WRITE_TOOLS for c in message.tool_calls or []):
                 previous = None

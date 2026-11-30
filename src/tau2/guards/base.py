@@ -202,6 +202,7 @@ class GuardedAgent(HalfDuplexAgent[GuardedAgentState]):
         max_replans: int = 3,
         on_guard_error: str = "block",
         isolated_write_steps: bool = False,
+        explain_replan: bool = False,
     ):
         super().__init__(tools=inner.tools, domain_policy=inner.domain_policy)
         if on_guard_error not in ("block", "allow"):
@@ -213,6 +214,7 @@ class GuardedAgent(HalfDuplexAgent[GuardedAgentState]):
         self.mode = BlockMode(mode)
         self.max_replans = max_replans
         self.on_guard_error = on_guard_error
+        self.explain_replan = explain_replan
         self.isolated_write_steps = isolated_write_steps
         tool_map = {t.name: t for t in inner.tools}
         if guarded_tools is None:
@@ -258,6 +260,7 @@ class GuardedAgent(HalfDuplexAgent[GuardedAgentState]):
             "on_guard_error": self.on_guard_error,
             "guarded_tools": sorted(self.guarded_tools),
             "guard": self.guard.describe(),
+            **({"explain_replan": True} if self.explain_replan else {}),
             **({"isolated_write_steps": True} if self.isolated_write_steps else {}),
         }
 
@@ -448,7 +451,7 @@ class GuardedAgent(HalfDuplexAgent[GuardedAgentState]):
         return errors
 
     def _blocked_tool_text(self, decision: GuardDecision) -> str:
-        if self.mode == BlockMode.REPLAN:
+        if self.mode == BlockMode.REPLAN and not self.explain_replan:
             return self.REPLAN_TOOL_ERROR
         conditions = _format_conditions(decision.violated_conditions)
         return (

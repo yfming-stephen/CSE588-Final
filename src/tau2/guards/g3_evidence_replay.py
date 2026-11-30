@@ -10,7 +10,7 @@ logged write attempt with the consent step bypassed:
 1. Recover the most recent ``Authorize this write:`` proposal before the call
    with a tolerant parser (Markdown fences and any trailing prompt allowed).
 2. Compare the proposal's tool and arguments with the actual call.
-3. Run G3's own evidence admission (``ProvenanceGuard._source``) on every cited
+3. Run G3's own evidence admission (``ProvenanceGuard._resolve_fact``) on every cited
    fact, against the guard state rebuilt from the same transcript, and report
    the first failing rule for each rejected fact.
 
@@ -33,7 +33,6 @@ from tau2.guards.provenance import (
     HEADER,
     ProvenanceGuard,
     canonical,
-    leaves,
     parse_offer,
 )
 from tau2.guards.summarize import load_simulations
@@ -81,55 +80,6 @@ def recover_offer(transcript, tools) -> tuple[Optional[dict], Optional[int], str
             problems.append("trailing_text")
         return offer, i, ",".join(problems) or "strict_parser_rejects"
     return None, None, "no_proposal"
-
-
-def why_rejected(guard: ProvenanceGuard, item, arguments) -> str:
-    """First rule of ``ProvenanceGuard._source`` that rejects ``item``."""
-    if not isinstance(item, dict) or set(item) != {"read", "query", "path", "value"}:
-        return "malformed_fact_keys"
-    read, query, path, expected = (item[k] for k in ("read", "query", "path", "value"))
-    if not isinstance(query, dict) or not isinstance(read, str):
-        return "malformed_fact_types"
-    if not isinstance(path, list) or not path:
-        return "empty_or_non_list_path"
-    shared = query.keys() & arguments.keys()
-    if not any(type(query[k]) in (str, int) and query[k] != "" for k in shared):
-        return "no_shared_target_argument"
-    if any(canonical(query[k]) != canonical(arguments[k]) for k in shared):
-        return "shared_argument_differs"
-    record = guard.reads.get((read, canonical(query)))
-    if record is None:
-        same_tool = [k for k in guard.reads if k[0] == read]
-        return "read_query_not_found" if same_tool else "read_missing_or_invalidated"
-    _, actual, target = record
-    if isinstance(actual, dict) and any(
-        canonical(actual[k]) != canonical(query[k]) for k in shared if k in actual
-    ):
-        return "result_contradicts_query"
-    for part in path:
-        if isinstance(actual, dict) and isinstance(part, str) and part in actual:
-            actual = actual[part]
-        elif isinstance(actual, list) and type(part) is int and 0 <= part < len(actual):
-            actual = actual[part]
-        else:
-            return "path_not_in_result"
-    if actual is None or expected is None:
-        return "null_value"
-    if isinstance(actual, (list, dict)) or isinstance(expected, (list, dict)):
-        return "non_scalar_value"
-    value = canonical(actual)
-    if value != canonical(expected):
-        return "value_mismatch"
-    if value in set(leaves(query)):
-        return "value_echoes_query"
-    if target:
-        if value in guard.unknown_write_values or value in guard.field_write_values.get(
-            (target, path[0]), ()
-        ):
-            return "value_previously_written"
-    elif value in guard.written_values:
-        return "value_previously_written"
-    return "admissible"
 
 
 def replay(attempt, context, trust_mode: str) -> dict:
@@ -181,8 +131,7 @@ def replay(attempt, context, trust_mode: str) -> dict:
         return row
     facts = []
     for item in evidence:
-        source = guard._source(item, call.arguments)
-        reason = why_rejected(guard, item, call.arguments)
+        source, reason = guard._resolve_fact(item, call, tools)
         if source is not None and reason != "admissible":
             reason = "admitted_by_trust_all:" + reason
         facts.append(

@@ -67,14 +67,32 @@ def is_tool(
     *,
     record_key: Optional[str] = None,
     writes_fields: tuple[str, ...] = (),
+    writes_related_fields: tuple[tuple[str, tuple[str, ...]], ...] = (),
+    related_record_keys: tuple[str, ...] = (),
+    display_id_aliases: tuple[tuple[str, str], ...] = (),
+    evidence_members: tuple[tuple[str, str], ...] = (),
+    evidence_member_arguments: tuple[tuple[str, str], ...] = (),
 ):
     """Decorator to mark a function as a tool.
 
     Args:
         record_key: Argument identifying a single record. Use a distinct key per
             record type. A read so annotated returns only that record.
-        writes_fields: Exhaustive top-level fields this write may affect, even on
-            failure. Omit when the tool may also affect other records.
+        writes_fields: Exhaustive top-level fields this write may affect on its
+            identified record, even on failure. Omit if the full write footprint
+            cannot be declared.
+        writes_related_fields: Additional affected fields, keyed by the related
+            record type's record_key. Conservatively expire these fields across
+            all cached records of that type.
+        related_record_keys: Authoritative top-level foreign keys returned by
+            a read with a record_key. A guard can use these to associate the
+            returned record with the record identified by a write's record_key.
+        display_id_aliases: (collection, field) pairs for display suffixes.
+            The collection is a returned mapping keyed by authoritative IDs.
+        evidence_members: (record key, collection) pairs for a read exposing a
+            mapping of child records indexed by their authoritative ID.
+        evidence_member_arguments: (record key, argument) pairs for a write
+            that names supporting records by a list of their IDs.
         tool_type: Conceptual classification (READ, WRITE, THINK, GENERIC).
         mutates_state: Whether this tool mutates environment / DB state.
             When ``None`` (the default) the value is **inferred** from
@@ -92,6 +110,11 @@ def is_tool(
     def decorator(func):
         func.record_key = record_key
         func.writes_fields = writes_fields
+        func.writes_related_fields = writes_related_fields
+        func.related_record_keys = related_record_keys
+        func.display_id_aliases = display_id_aliases
+        func.evidence_members = evidence_members
+        func.evidence_member_arguments = evidence_member_arguments
         setattr(func, TOOL_ATTR, True)
         setattr(func, TOOL_TYPE_ATTR, tool_type)
         setattr(func, MUTATES_STATE_ATTR, mutates_state)

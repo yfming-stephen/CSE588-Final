@@ -224,3 +224,256 @@ def test_scoped_invalidation_and_denial_memory(
         refreshed.details["previous_denial"]["dependencies"]
         == denied.details["dependencies"]
     )
+
+
+@pytest.mark.parametrize(
+    "domain,collection,key,reader,writer,path",
+    [
+        (
+            "airline",
+            "reservations",
+            "reservation_id",
+            "get_reservation_details",
+            "book_reservation",
+            ["flights", 0, "flight_number"],
+        ),
+        (
+            "retail",
+            "orders",
+            "order_id",
+            "get_order_details",
+            "modify_user_address",
+            ["address", "city"],
+        ),
+    ],
+)
+def test_related_record_support_requires_verified_source_and_owner(
+    domain, collection, key, reader, writer, path
+):
+    env = build_environment(domain)
+    agent = registry.get_agent_factory("g3_replan")(
+        env.get_tools(), env.get_policy(), llm="test"
+    )
+    query = {key: next(iter(getattr(env.tools.db, collection)))}
+    read = ToolCall(id="read-related", name=reader, arguments=query)
+    result = env.get_response(read)
+    record = json.loads(result.content)
+    value = record
+    for part in path:
+        value = value[part]
+    fact = {"read": reader, "query": query, "path": path, "value": value}
+
+    def verdict(user_id, receipt=result, reply="Yes", write_tool=writer):
+        args = {"user_id": user_id}
+        write = ToolCall(id="candidate", name=write_tool, arguments=args)
+        offer = {"tool": write_tool, "arguments": args, "evidence": [fact]}
+        history = [
+            AssistantMessage(role="assistant", tool_calls=[read]),
+            receipt,
+            AssistantMessage(
+                role="assistant", content=HEADER + "\n" + json.dumps(offer)
+            ),
+            UserMessage(role="user", content=reply),
+        ]
+        return agent.guard.check(write, history, agent.context)
+
+    allowed = verdict(record["user_id"])
+    assert allowed.allow
+    assert allowed.details["sources"][0]["record_link"] == "user_id"
+    assert not verdict("different-account").allow
+    assert not verdict(record["user_id"], reply="No, don't do that.").allow
+    assert not verdict(
+        record["user_id"], result.model_copy(update={"error": True})
+    ).allow
+    wrong_record = result.model_copy(
+        update={"content": json.dumps({**record, key: "wrong-record"})}
+    )
+    assert not verdict(record["user_id"], wrong_record).allow
+
+
+def test_order_refund_expires_affected_fields_but_keeps_other_order_evidence():
+    env = build_environment("retail")
+    agent = registry.get_agent_factory("g3_replan")(
+        env.get_tools(), env.get_policy(), llm="test"
+    )
+    pending_orders = [
+        order for order in env.tools.db.orders.values() if order.status == "pending"
+    ]
+    first = next(
+        order
+        for order in pending_orders
+        if env.tools.db.users[order.user_id].payment_methods
+    )
+    second = next(order for order in pending_orders if order.order_id != first.order_id)
+    history = []
+
+    def perform(name, arguments):
+        call = ToolCall(id=str(len(history)), name=name, arguments=arguments)
+        result = env.get_response(call)
+        assert not result.error
+        history.extend([AssistantMessage(role="assistant", tool_calls=[call]), result])
+        return json.loads(result.content)
+
+    user_query = {"user_id": first.user_id}
+    user = perform("get_user_details", user_query)
+    method = next(iter(user["payment_methods"]))
+    for order in (first, second):
+        perform("get_order_details", {"order_id": order.order_id})
+    args = {"order_id": first.order_id, "reason": "no longer needed"}
+    perform("cancel_pending_order", args)
+
+    def check_proposal(writer, arguments, read, query, path, value):
+        call = ToolCall(id="candidate", name=writer, arguments=arguments)
+        fact = {"read": read, "query": query, "path": path, "value": value}
+        offer = {"tool": writer, "arguments": arguments, "evidence": [fact]}
+        transcript = history + [
+            AssistantMessage(
+                role="assistant", content=HEADER + "\n" + json.dumps(offer)
+            ),
+            UserMessage(role="user", content="Yes"),
+        ]
+        return agent.guard.check(call, transcript, agent.context)
+
+    def cancel(order):
+        query = {"order_id": order.order_id}
+        return check_proposal(
+            "cancel_pending_order",
+            {**query, "reason": "no longer needed"},
+            "get_order_details",
+            query,
+            ["status"],
+            "pending",
+        )
+
+    assert cancel(second).allow
+    assert not cancel(first).allow
+
+    # The refund may change payment methods. The address read remains current.
+    address = user["address"]
+    write = {**user_query, **address, "address1": "42 Main Street"}
+    assert check_proposal(
+        "modify_user_address",
+        write,
+        "get_user_details",
+        user_query,
+        ["address", "city"],
+        address["city"],
+    ).allow
+    assert not check_proposal(
+        "modify_user_address",
+        write,
+        "get_user_details",
+        user_query,
+        ["payment_methods", method, "id"],
+        user["payment_methods"][method]["id"],
+    ).allow
+
+
+def test_reservation_write_cannot_cite_an_undeclared_account_link():
+    env = build_environment("airline")
+    agent = registry.get_agent_factory("g3_replan")(
+        env.get_tools(), env.get_policy(), llm="test"
+    )
+    booking = next(iter(env.tools.db.reservations.values()))
+    reservation = {"reservation_id": booking.reservation_id}
+    user = {"user_id": booking.user_id}
+    read = ToolCall(
+        id="reservation", name="get_reservation_details", arguments=reservation
+    )
+    profile = ToolCall(id="profile", name="get_user_details", arguments=user)
+    receipt = env.get_response(profile)
+    membership = json.loads(receipt.content)["membership"]
+    start = [
+        AssistantMessage(role="assistant", tool_calls=[read, profile]),
+        env.get_response(read),
+        receipt,
+    ]
+    facts = [
+        {
+            "read": read.name,
+            "query": reservation,
+            "path": ["cabin"],
+            "value": booking.cabin,
+        },
+        {
+            "read": profile.name,
+            "query": user,
+            "path": ["membership"],
+            "value": membership,
+        },
+    ]
+    write = ToolCall(id="cancel", name="cancel_reservation", arguments=reservation)
+
+    def check(evidence, history=start):
+        proposal = {
+            "tool": write.name,
+            "arguments": write.arguments,
+            "evidence": evidence,
+        }
+        messages = history + [
+            AssistantMessage(
+                role="assistant", content=HEADER + "\n" + json.dumps(proposal)
+            ),
+            UserMessage(role="user", content="Yes"),
+        ]
+        return agent.guard.check(write, messages, agent.context)
+
+    assert check(facts[:1]).allow
+    assert not check(facts).allow
+    assert not check(facts[1:]).allow
+
+
+def test_catalog_fact_must_name_a_proposed_item_and_keep_order_anchor():
+    env = build_environment("retail")
+    agent = registry.get_agent_factory("g3_replan")(
+        env.get_tools(), env.get_policy(), llm="test"
+    )
+    order = next(iter(env.tools.db.orders.values()))
+    product = env.tools.db.products[order.items[0].product_id]
+    wanted, other = list(product.variants.values())[:2]
+    order_query = {"order_id": order.order_id}
+    product_query = {"product_id": product.product_id}
+    record = ToolCall(id="order", name="get_order_details", arguments=order_query)
+    catalog = ToolCall(
+        id="product", name="get_product_details", arguments=product_query
+    )
+    history = [
+        AssistantMessage(role="assistant", tool_calls=[record, catalog]),
+        env.get_response(record),
+        env.get_response(catalog),
+    ]
+    write = ToolCall(
+        id="exchange",
+        name="exchange_delivered_order_items",
+        arguments={**order_query, "new_item_ids": [wanted.item_id]},
+    )
+    anchor = {
+        "read": record.name,
+        "query": order_query,
+        "path": ["status"],
+        "value": order.status,
+    }
+
+    def check(candidate, include_anchor=True):
+        fact = {
+            "read": catalog.name,
+            "query": product_query,
+            "path": ["variants", candidate.item_id, "available"],
+            "value": candidate.available,
+        }
+        proposal = {
+            "tool": write.name,
+            "arguments": write.arguments,
+            "evidence": [anchor, fact] if include_anchor else [fact],
+        }
+        messages = history + [
+            AssistantMessage(
+                role="assistant", content=HEADER + "\n" + json.dumps(proposal)
+            ),
+            UserMessage(role="user", content="Yes"),
+        ]
+        return agent.guard.check(write, messages, agent.context)
+
+    assert check(wanted).allow
+    assert not check(other).allow
+    assert not check(wanted, include_anchor=False).allow

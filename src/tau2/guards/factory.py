@@ -96,6 +96,13 @@ def create_g2_agent(tools, domain_policy, *, mode: BlockMode | str, **kwargs):
     retail = isinstance(guard, RetailRuleGuard)
     if retail:
         domain_policy += CONFIRMATION_INSTRUCTION
+    else:
+        domain_policy += (
+            "\nBefore an airline write, verify its policy prerequisites with tools. "
+            "For cancellation or cabin changes, look up each segment’s flight "
+            "status on its booked date. Summarize the exact action, payment and "
+            "price difference when applicable, and obtain confirmation."
+        )
     agent_args, opts = split_guard_args(kwargs.get("llm_args"))
     inner = LLMAgent(
         tools=tools,
@@ -113,6 +120,7 @@ def create_g2_agent(tools, domain_policy, *, mode: BlockMode | str, **kwargs):
         max_replans=max_replans,
         on_guard_error="block",
         isolated_write_steps=retail,
+        explain_replan=True,
     )
 
 
@@ -142,6 +150,7 @@ def create_g3_agent(tools, domain_policy, *, mode: BlockMode | str, **kwargs):
         mode=mode,
         max_replans=max_replans,
         on_guard_error="block",
+        explain_replan=True,
     )
 
 
