@@ -1,0 +1,202 @@
+"""G3 consent interface: proposal parsing, natural-language approval, lifetime."""
+
+import json
+
+import pytest
+
+from tau2.data_model.message import AssistantMessage, ToolCall, UserMessage
+from tau2.guards.base import GuardContext, GuardedAgent
+from tau2.guards.provenance import HEADER, ProvenanceGuard, consent, read_offer
+from tau2.runner.build import build_environment
+
+OFFER = {"tool": "cancel_reservation", "arguments": {"reservation_id": "ABC123"}}
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "Yes",
+        "Yes, please go ahead and make the change.",
+        "That all looks good to me! Please go ahead and process the reservation "
+        "as described.",
+        "Sure, go ahead.",
+        "Yes, that's correct.",
+        "Yes, please.",
+        "Okay, proceed with cancelling ABC123.",
+        "Yes, I confirm. ###STOP###",
+    ],
+)
+def test_natural_approvals_are_accepted(reply):
+    assert consent(reply, OFFER) == (True, None)
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "No.",
+        "Don't do that.",
+        "Yes, but use my other card.",
+        "Yes, do it. Also, change the amount.",
+        "Wait, actually let me think.",
+        "Can you double-check first?",
+        "Yes, if it's refundable.",
+        "Yes, use the different flight instead.",
+        "Yes, cancel XYZ789.",
+        "Thanks for the information.",
+    ],
+)
+def test_conditional_or_absent_approvals_are_rejected(reply):
+    approved, problem = consent(reply, OFFER)
+    assert not approved and problem
+
+
+def test_no_proposal_cannot_be_approved():
+    assert consent("Yes", None) == (False, "no proposal to approve")
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        'Confirm?\n{h}\n{j}\nReply "yes" to confirm and proceed.',
+        "{h}\n```json\n{j}\n```\nShall I go ahead?",
+        "**{h}**\n```\n{j}\n```",
+        "Summary first.\n{h} {j}",
+    ],
+)
+def test_proposal_formats_are_tolerated(template):
+    tools = {t.name: t for t in build_environment("airline").get_tools()}
+    content = template.format(h=HEADER, j=json.dumps({**OFFER, "evidence": []}))
+    offer, problem = read_offer(content, tools)
+    assert problem is None and offer["tool"] == "cancel_reservation"
+
+
+@pytest.mark.parametrize(
+    "content,problem",
+    [
+        ("No proposal here.", None),
+        (f"{HEADER}\n{{not json", "could not be parsed"),
+        (f"{HEADER}\n{{}} and {HEADER}\n{{}}", "more than one proposal"),
+        (f"{HEADER}\n{json.dumps(OFFER)}", "evidence"),
+        (
+            f"{HEADER}\n" + json.dumps({**OFFER, "evidence": []}) + json.dumps(OFFER),
+            "more than one proposal",
+        ),
+        (
+            f"{HEADER}\n" + json.dumps({**OFFER, "tool": "get_user_details"}),
+            "not a registered write tool",
+        ),
+    ],
+)
+def test_rejected_proposals_say_why(content, problem):
+    tools = {t.name: t for t in build_environment("airline").get_tools()}
+    offer, found = read_offer(content, tools)
+    assert offer is None
+    assert found is None if problem is None else problem in found
+
+
+@pytest.fixture
+def world():
+    env = build_environment("airline")
+    tools = {t.name: t for t in env.get_tools()}
+    context = GuardContext(domain_policy=env.get_policy(), tools=tools)
+    rid = next(iter(env.tools.db.reservations))
+    read = ToolCall(
+        id="r1", name="get_reservation_details", arguments={"reservation_id": rid}
+    )
+    result = env.get_response(read)
+    cabin = json.loads(result.content)["cabin"]
+    fact = {
+        "read": read.name,
+        "query": read.arguments,
+        "path": ["cabin"],
+        "value": cabin,
+    }
+    args = {"reservation_id": rid}
+    proposal = AssistantMessage(
+        role="assistant",
+        content='Cancel it? Reply "yes" to confirm.\n'
+        + HEADER
+        + "\n```json\n"
+        + json.dumps(
+            {"tool": "cancel_reservation", "arguments": args, "evidence": [fact]}
+        )
+        + "\n```",
+    )
+    history = [AssistantMessage(role="assistant", tool_calls=[read]), result, proposal]
+    write = ToolCall(id="w1", name="cancel_reservation", arguments=args)
+    return context, read, result, history, write
+
+
+def check(context, write, messages):
+    return ProvenanceGuard().check(write, messages, context)
+
+
+def yes(text="Yes, please go ahead and make the change."):
+    return UserMessage(role="user", content=text)
+
+
+def test_fenced_proposal_and_natural_reply_allow_the_write(world):
+    context, _, _, history, write = world
+    decision = check(context, write, history + [yes()])
+    assert decision.allow, decision.violated_conditions
+    assert decision.details["consent"] == "approved"
+
+
+def test_approval_survives_reads_but_not_user_text_or_writes(world):
+    context, read, result, history, write = world
+    reread = read.model_copy(update={"id": "r2"})
+    reads = [
+        AssistantMessage(role="assistant", tool_calls=[reread]),
+        result.model_copy(update={"id": "r2"}),
+    ]
+    assert check(context, write, history + [yes()] + reads).allow
+
+    later = history + [yes(), UserMessage(role="user", content="Thanks!")]
+    decision = check(context, write, later)
+    assert not decision.allow
+    assert "no proposal preceded" in decision.violated_conditions[0]
+
+    used = history + [
+        yes(),
+        AssistantMessage(role="assistant", tool_calls=[write]),
+        result.model_copy(update={"id": "w1"}),
+    ]
+    again = write.model_copy(update={"id": "w2"})
+    decision = check(context, again, used)
+    assert not decision.allow
+    assert "one write only" in " ".join(decision.violated_conditions)
+
+
+def test_same_step_calls_get_specific_reasons(world):
+    context, read, _, history, write = world
+    pending = AssistantMessage(
+        role="assistant",
+        content=GuardedAgent.PENDING_NOTE,
+        tool_calls=[read.model_copy(update={"id": "r3"})],
+    )
+    decision = check(context, write, history + [yes(), pending])
+    assert not decision.allow
+    assert decision.violated_conditions[0] == (
+        "finish pending tool calls first: issue the write alone, in a step after "
+        "earlier calls have returned"
+    )
+
+
+def test_block_reasons_explain_the_consent_failure(world):
+    context, _, _, history, write = world
+    refused = check(context, write, history + [yes("Yes, but not today.")])
+    assert "did not approve it" in refused.violated_conditions[0]
+
+    changed = write.model_copy(update={"arguments": {"reservation_id": "OTHER1"}})
+    differs = check(context, changed, history + [yes()])
+    assert (
+        "differs from the approved proposal in reservation_id"
+        in (differs.violated_conditions[0])
+    )
+
+    broken = history[:-1] + [
+        AssistantMessage(role="assistant", content=f"{HEADER}\n{{oops"),
+        yes(),
+    ]
+    unparsed = check(context, write, broken)
+    assert "the last proposal was not accepted" in unparsed.violated_conditions[0]
